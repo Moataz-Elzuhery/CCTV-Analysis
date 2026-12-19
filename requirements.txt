@@ -1,0 +1,8 @@
+# Install PyTorch FIRST using the command for your machine from https://pytorch.org
+# (on a GPU server choose the CUDA build), then: pip install -r requirements.txt
+ultralytics>=8.4
+opencv-python>=4.8
+numpy>=1.24
+pandas>=2.0
+lap>=0.5.12  # required by ByteTrack
+python-dotenv>=1.0

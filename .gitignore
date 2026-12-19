@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+venv/
+.venv/
+.pytest_cache/
+
+# Secrets: real values live in .env, the template .env.example is committed
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+
+# Large / private files stay out of git
+*.zip
+models/*.pt
+data/raw/*
+data/processed/*
+data/output/*
+data/dataset/
+!**/.gitkeep

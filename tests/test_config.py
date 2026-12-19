@@ -1,0 +1,54 @@
+from pathlib import Path
+
+import pytest
+
+from src.config import PROJECT_ROOT, Settings
+
+
+def test_defaults_are_used_when_nothing_is_set():
+    assert Settings.from_env({}) == Settings()
+
+
+def test_blank_values_keep_the_default():
+    # `.env.example` ships with blank values: they must not override anything.
+    blanks = {"VIDEO_SOURCE": "", "CONFIDENCE": "  ", "DEVICE": ""}
+    assert Settings.from_env(blanks) == Settings()
+
+
+def test_values_are_read_and_converted():
+    settings = Settings.from_env(
+        {"CONFIDENCE": "0.6", "IMAGE_SIZE": "960", "DEVICE": "cpu"}
+    )
+    assert settings.confidence == 0.6
+    assert settings.image_size == 960
+    assert settings.device == "cpu"
+
+
+def test_stream_url_is_kept_untouched():
+    url = "rtsp://user:secret@192.168.1.10:554/stream1"
+    assert Settings.from_env({"VIDEO_SOURCE": url}).video_source == url
+
+
+def test_relative_paths_resolve_from_project_root():
+    settings = Settings.from_env({"VIDEO_SOURCE": "data/raw/cam1.mp4",
+                                  "MODEL_PATH": "models/custom.pt"})
+    assert settings.video_source == str(PROJECT_ROOT / "data/raw/cam1.mp4")
+    assert settings.model_path == PROJECT_ROOT / "models/custom.pt"
+
+
+def test_absolute_paths_are_kept(tmp_path):
+    settings = Settings.from_env({"OUTPUT_PATH": str(tmp_path / "out.mp4")})
+    assert settings.output_path == Path(tmp_path / "out.mp4")
+
+
+def test_invalid_number_names_the_offending_variable():
+    with pytest.raises(ValueError, match="CONFIDENCE"):
+        Settings.from_env({"CONFIDENCE": "high"})
+
+
+def test_min_track_seconds_is_converted_to_frames_for_any_fps():
+    settings = Settings.from_env({"MIN_TRACK_SECONDS": "0.5"})
+    assert settings.min_track_seconds == 0.5
+    assert settings.min_track_frames(fps=30) == 15
+    assert settings.min_track_frames(fps=10) == 5
+    assert Settings(min_track_seconds=0).min_track_frames(fps=30) == 1  # never below 1

@@ -1,0 +1,12 @@
+# ByteTrack settings tuned for crowded indoor CCTV:
+# - Longer track_buffer (~4-5s at 25 FPS) so brief occlusions don't mint new IDs.
+# - Higher new_track_thresh so weak flickering detections don't start fake tracks.
+# - Low track_low_thresh so partially hidden people behind counters stay tracked.
+
+tracker_type: bytetrack
+track_high_thresh: 0.45
+track_low_thresh: 0.1
+new_track_thresh: 0.55
+track_buffer: 120
+match_thresh: 0.85
+fuse_score: True

@@ -1,0 +1,20 @@
+# BoT-SORT tuned for fixed indoor CCTV with appearance Re-ID:
+# - gmc_method: none  -> fixed wall camera (faster, no false motion drift).
+# - with_reid: True + model: auto -> matches people by appearance (clothes/body)
+#   using YOLO's own features so occluded people keep the same track ID.
+# - track_buffer: 180 -> remembers lost tracks longer across occlusions.
+
+tracker_type: botsort
+track_high_thresh: 0.35
+track_low_thresh: 0.1
+new_track_thresh: 0.50
+track_buffer: 180
+match_thresh: 0.85
+fuse_score: True
+
+gmc_method: none
+
+proximity_thresh: 0.35
+appearance_thresh: 0.70
+with_reid: True
+model: auto
