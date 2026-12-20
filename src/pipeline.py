@@ -15,7 +15,7 @@ import pandas as pd
 
 from src.config import Settings
 from src.schemas import TrackedPerson, ZoneCountEvent
-from src.staff_classifier import UniformStaffClassifier
+from src.staff_classifier import StaffClassifier, UniformStaffClassifier
 from src.track_filter import TrackConfirmer
 from src.video_reader import VideoReader
 from src.video_writer import VideoWriter
@@ -49,7 +49,12 @@ def _frame_stride(source_fps: float, target_fps: float) -> int:
     return max(1, round(source_fps / target_fps))
 
 
-def run_pipeline(settings: Settings, tracker: Tracker, show: bool = False) -> RunSummary:
+def run_pipeline(
+    settings: Settings,
+    tracker: Tracker,
+    show: bool = False,
+    staff_classifier: StaffClassifier | None = None,
+) -> RunSummary:
     summary = RunSummary()
 
     try:
@@ -67,9 +72,13 @@ def run_pipeline(settings: Settings, tracker: Tracker, show: bool = False) -> Ru
             zones_px = settings.zones_in_pixels(info.width, info.height)
             staff_zones_px = settings.staff_zones_in_pixels(info.width, info.height)
             confirmer = TrackConfirmer(settings.min_track_frames(effective_fps))
-            classifier = UniformStaffClassifier(
-                white_threshold=settings.staff_white_threshold,
-                staff_zones=staff_zones_px,
+            classifier: StaffClassifier = (
+                staff_classifier
+                if staff_classifier is not None
+                else UniformStaffClassifier(
+                    white_threshold=settings.staff_white_threshold,
+                    staff_zones=staff_zones_px,
+                )
             )
             counter = ZoneCounter(zones_px)
             writer_ctx = (
@@ -167,7 +176,7 @@ def save_occupancy_csv(summary: RunSummary, csv_path: Path) -> None:
 def _split_roles(
     frame: np.ndarray,
     people: list[TrackedPerson],
-    classifier: UniformStaffClassifier,
+    classifier: StaffClassifier,
     step_index: int,
 ) -> tuple[list[TrackedPerson], list[TrackedPerson]]:
     """Use model-predicted roles when available; otherwise fall back to heuristic."""
