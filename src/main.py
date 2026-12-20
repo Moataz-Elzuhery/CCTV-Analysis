@@ -2,13 +2,15 @@
 
     python -m src.main
     python -m src.main --video data/raw/cam1.mp4 --device cpu --show
-    python -m src.main --video rtsp://user:pass@192.168.1.10:554/stream1
+    python -m src.main --video rtsp://user:pass@192.168.1.10:554/stream1 --headless
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import signal
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,7 +18,8 @@ from dotenv import load_dotenv
 
 from src.config import PROJECT_ROOT, Settings, resolve_device
 from src.detector import load_yolo_model
-from src.pipeline import run_pipeline, save_events_csv, save_occupancy_csv
+from src.logging_setup import setup_logging
+from src.pipeline import run_pipeline
 from src.staff_classifier import ModelStaffClassifier
 from src.tracker import PersonTracker
 
@@ -36,15 +39,33 @@ def parse_args(defaults: Settings) -> argparse.Namespace:
     )
     parser.add_argument("--no-video", action="store_true", help="skip writing annotated MP4")
     parser.add_argument("--show", action="store_true", help="display a live preview window")
+    parser.add_argument(
+        "--headless", action="store_true",
+        help="24/7 server mode: no GUI windows, no MP4 output, bounded RAM, streaming CSVs",
+    )
     return parser.parse_args()
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+def _install_signal_handlers(stop_event: threading.Event) -> None:
+    def _handle(signum, _frame):
+        logger.info("Received signal %d; requesting graceful shutdown...", signum)
+        stop_event.set()
 
+    signal.signal(signal.SIGINT, _handle)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle)
+
+
+def main() -> None:
     load_dotenv(PROJECT_ROOT / ".env")  # real environment variables still win
     defaults = Settings.from_env()
     args = parse_args(defaults)
+
+    headless = args.headless
+    show = False if headless else args.show
+    save_video = False if (headless or args.no_video) else True
+    is_stream = "://" in args.video
+
     settings = replace(
         defaults,
         video_source=args.video,
@@ -53,9 +74,17 @@ def main() -> None:
         confidence=args.conf,
         device=resolve_device(args.device),
         process_fps=args.process_fps,
-        save_video=not args.no_video,
+        save_video=save_video,
     )
-    logger.info("Running on device: %s", settings.device)
+
+    log_file = setup_logging(settings.log_dir)
+    logger.info(
+        "Starting | device=%s | headless=%s | log=%s",
+        settings.device, headless, log_file,
+    )
+
+    stop_event = threading.Event()
+    _install_signal_handlers(stop_event)
 
     tracker = PersonTracker(
         model=load_yolo_model(settings.model_path),
@@ -73,15 +102,22 @@ def main() -> None:
             device=settings.device,
         )
 
-    summary = run_pipeline(settings, tracker, show=args.show, staff_classifier=staff_classifier)
-
     csv_path = settings.output_path.with_suffix(".events.csv")
-    save_events_csv(summary, csv_path)
     occupancy_path = settings.output_path.with_suffix(".occupancy.csv")
-    save_occupancy_csv(summary, occupancy_path)
+
+    summary = run_pipeline(
+        settings,
+        tracker,
+        show=show,
+        staff_classifier=staff_classifier,
+        events_csv_path=csv_path,
+        occupancy_csv_path=occupancy_path,
+        stop_event=stop_event,
+        keep_history=not (headless or is_stream),
+    )
 
     zone_stats = " | ".join(
-        f"{name}: peak={peak}, confirmed_ids={len(summary.unique_track_ids.get(name, set()))}"
+        f"{name}: peak={peak}"
         for name, peak in summary.peak_counts.items()
     )
     logger.info(

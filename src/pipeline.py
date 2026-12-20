@@ -1,10 +1,11 @@
-"""Glue: read frames -> track -> confirm -> count in zones -> draw -> write.
+"""Glue: read frames -> track -> confirm -> classify -> count in zones -> stream CSV / draw.
 Contains no model code, so it can be tested with a fake tracker."""
 
 from __future__ import annotations
 
 import logging
-from contextlib import nullcontext
+import threading
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -14,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import Settings
+from src.csv_sinks import StreamingEventsWriter, StreamingOccupancyWriter
 from src.schemas import TrackedPerson, ZoneCountEvent
 from src.staff_classifier import StaffClassifier, UniformStaffClassifier
 from src.track_filter import TrackConfirmer
@@ -54,11 +56,21 @@ def run_pipeline(
     tracker: Tracker,
     show: bool = False,
     staff_classifier: StaffClassifier | None = None,
+    *,
+    events_csv_path: Path | None = None,
+    occupancy_csv_path: Path | None = None,
+    stop_event: threading.Event | None = None,
+    keep_history: bool = True,
 ) -> RunSummary:
     summary = RunSummary()
 
     try:
-        with VideoReader(settings.video_source) as reader:
+        with VideoReader(
+            settings.video_source,
+            reconnect_delay_s=settings.reconnect_delay_s,
+            max_reconnect_attempts=settings.max_reconnect_attempts,
+            stop_event=stop_event,
+        ) as reader:
             info = reader.info
             summary.fps = info.fps
             stride = _frame_stride(info.fps, settings.process_fps)
@@ -80,17 +92,35 @@ def run_pipeline(
                     staff_zones=staff_zones_px,
                 )
             )
-            counter = ZoneCounter(zones_px)
-            writer_ctx = (
-                VideoWriter(settings.output_path, replace(info, fps=effective_fps))
-                if settings.save_video
-                else nullcontext(None)
-            )
+            counter = ZoneCounter(zones_px, track_unique_ids=keep_history)
 
             last_sampled_sec = -1
-            with writer_ctx as writer:
+            with ExitStack() as stack:
+                writer = (
+                    stack.enter_context(
+                        VideoWriter(settings.output_path, replace(info, fps=effective_fps))
+                    )
+                    if settings.save_video
+                    else None
+                )
+                events_sink = (
+                    stack.enter_context(StreamingEventsWriter(events_csv_path, info.fps))
+                    if events_csv_path is not None
+                    else None
+                )
+                occupancy_sink = (
+                    stack.enter_context(
+                        StreamingOccupancyWriter(occupancy_csv_path, zones_px.keys())
+                    )
+                    if occupancy_csv_path is not None
+                    else None
+                )
+
                 try:
                     for frame_index, frame in enumerate(reader.frames()):
+                        if stop_event is not None and stop_event.is_set():
+                            logger.info("Stop signal received; exiting cleanly")
+                            break
                         if frame_index % stride != 0:
                             continue
 
@@ -98,7 +128,13 @@ def run_pipeline(
                         confirmed = confirmer.filter(tracker.track(frame), step_index)
                         customers, staff = _split_roles(frame, confirmed, classifier, step_index)
                         update = counter.update(customers, frame_index)
-                        summary.events.extend(update.events)
+
+                        if update.events:
+                            if events_sink is not None:
+                                events_sink.write(update.events)
+                            if keep_history:
+                                summary.events.extend(update.events)
+
                         if len(staff) > summary.peak_staff:
                             summary.peak_staff = len(staff)
 
@@ -107,7 +143,10 @@ def run_pipeline(
                             last_sampled_sec = current_sec
                             time_s = round(frame_index / info.fps, 2)
                             snapshot = {**counter.current_counts, "staff": len(staff)}
-                            summary.occupancy.append((time_s, snapshot))
+                            if occupancy_sink is not None:
+                                occupancy_sink.write(time_s, snapshot)
+                            if keep_history:
+                                summary.occupancy.append((time_s, snapshot))
 
                         if writer is not None or show:
                             in_zone_ids = {
@@ -137,12 +176,13 @@ def run_pipeline(
                             logger.info("Stopped by user")
                             break
                 except KeyboardInterrupt:
-                    logger.info("Interrupted by user (Ctrl+C); saving results so far")
+                    logger.info("Interrupted by user (Ctrl+C); exiting cleanly")
 
         summary.peak_counts = dict(counter.peak_counts)
-        summary.unique_track_ids = {
-            name: set(ids) for name, ids in counter.unique_track_ids.items()
-        }
+        if keep_history:
+            summary.unique_track_ids = {
+                name: set(ids) for name, ids in counter.unique_track_ids.items()
+            }
     finally:
         if show:
             cv2.destroyAllWindows()
