@@ -1,0 +1,171 @@
+"""Extract cropped person images for training a Phase-3 staff/customer classifier.
+
+Pre-sorts crops into `<out>/staff/` and `<out>/customer/` using the current
+heuristic so ~80% are already in the right folder. You simply review the two
+folders in File Explorer and drag misclassified crops into the right folder.
+
+Limits crops per track (e.g. 1 crop every 1.5s, max 6 per person) so someone
+standing still doesn't flood the dataset with identical frames.
+
+Usage:
+    python -m tools.extract_crops --video data/raw/test.mp4 --out data/crops
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import cv2
+import numpy as np
+from dotenv import load_dotenv
+
+from src.config import PROJECT_ROOT, Settings, resolve_device
+from src.detector import load_yolo_model
+from src.pipeline import Tracker
+from src.schemas import BoundingBox
+from src.staff_classifier import UniformStaffClassifier
+from src.track_filter import TrackConfirmer
+from src.tracker import PersonTracker
+from src.video_reader import VideoReader
+
+
+def crop_person(
+    frame: np.ndarray,
+    box: BoundingBox,
+    padding: float = 0.05,
+    min_width: int = 32,
+    min_height: int = 48,
+) -> np.ndarray | None:
+    """Return a padded crop of `box`, or None if the box is too small."""
+    frame_h, frame_w = frame.shape[:2]
+    bw = box.x2 - box.x1
+    bh = box.y2 - box.y1
+    if bw < min_width or bh < min_height:
+        return None
+
+    pad_x = bw * padding
+    pad_y = bh * padding
+    x1 = max(0, int(box.x1 - pad_x))
+    y1 = max(0, int(box.y1 - pad_y))
+    x2 = min(frame_w, int(box.x2 + pad_x))
+    y2 = min(frame_h, int(box.y2 + pad_y))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return frame[y1:y2, x1:x2]
+
+
+def extract_crops(
+    video_source: str,
+    output_dir: Path,
+    tracker: Tracker,
+    settings: Settings,
+    every_seconds_per_track: float = 1.5,
+    max_per_track: int = 6,
+    min_width: int = 32,
+    min_height: int = 48,
+) -> dict[str, int]:
+    """Run tracking on `video_source` and save person crops into `staff/` and `customer/`."""
+    staff_dir = output_dir / "staff"
+    customer_dir = output_dir / "customer"
+    staff_dir.mkdir(parents=True, exist_ok=True)
+    customer_dir.mkdir(parents=True, exist_ok=True)
+
+    counts = {"staff": 0, "customer": 0}
+    saved_per_track: dict[int, int] = {}
+    last_saved_frame: dict[int, int] = {}
+    stem = Path(video_source).stem if "://" not in video_source else "stream"
+
+    with VideoReader(video_source) as reader:
+        info = reader.info
+        stride = (
+            max(1, round(info.fps / settings.process_fps))
+            if 0 < settings.process_fps < info.fps
+            else 1
+        )
+        effective_fps = info.fps / stride
+        gap_frames = max(1, round(info.fps * every_seconds_per_track))
+
+        confirmer = TrackConfirmer(settings.min_track_frames(effective_fps))
+        classifier = UniformStaffClassifier(
+            white_threshold=settings.staff_white_threshold,
+            staff_zones=settings.staff_zones_in_pixels(info.width, info.height),
+        )
+
+        step_index = 0
+        for frame_index, frame in enumerate(reader.frames()):
+            if frame_index % stride != 0:
+                continue
+
+            confirmed = confirmer.filter(tracker.track(frame), step_index)
+            customers, staff = classifier.classify(frame, confirmed, step_index)
+            step_index += 1
+
+            for role, group, target_dir in (
+                ("staff", staff, staff_dir),
+                ("customer", customers, customer_dir),
+            ):
+                for person in group:
+                    tid = person.track_id
+                    if saved_per_track.get(tid, 0) >= max_per_track:
+                        continue
+                    prev_frame = last_saved_frame.get(tid)
+                    if prev_frame is not None and (frame_index - prev_frame) < gap_frames:
+                        continue
+
+                    crop = crop_person(
+                        frame, person.box, min_width=min_width, min_height=min_height
+                    )
+                    if crop is None:
+                        continue
+
+                    filename = f"{stem}_tid{tid:04d}_f{frame_index:06d}.jpg"
+                    cv2.imwrite(str(target_dir / filename), crop)
+                    saved_per_track[tid] = saved_per_track.get(tid, 0) + 1
+                    last_saved_frame[tid] = frame_index
+                    counts[role] += 1
+
+    return counts
+
+
+def main() -> None:
+    load_dotenv(PROJECT_ROOT / ".env")
+    defaults = Settings.from_env()
+
+    parser = argparse.ArgumentParser(
+        description="Extract person crops pre-sorted into staff/ and customer/ folders"
+    )
+    parser.add_argument("--video", default=defaults.video_source, help="source video file")
+    parser.add_argument("--out", type=Path, default=PROJECT_ROOT / "data" / "crops")
+    parser.add_argument(
+        "--every", type=float, default=1.5, help="min seconds between crops of the same track"
+    )
+    parser.add_argument(
+        "--max-per-track", type=int, default=6, help="max crops saved per track ID"
+    )
+    args = parser.parse_args()
+
+    device = resolve_device(defaults.device)
+    tracker = PersonTracker(
+        model=load_yolo_model(defaults.model_path),
+        confidence=defaults.confidence,
+        image_size=defaults.image_size,
+        device=device,
+        tracker_config=defaults.tracker_config,
+        iou=defaults.iou,
+    )
+    counts = extract_crops(
+        video_source=args.video,
+        output_dir=args.out,
+        tracker=tracker,
+        settings=defaults,
+        every_seconds_per_track=args.every,
+        max_per_track=args.max_per_track,
+    )
+    print(
+        f"Saved {counts['staff']} staff crops and {counts['customer']} customer crops into {args.out}"
+    )
+
+
+if __name__ == "__main__":
+    main()
