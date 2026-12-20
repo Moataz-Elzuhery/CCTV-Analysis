@@ -35,7 +35,12 @@ class ZoneCounter:
     accurate even if the tracker occasionally reassigns an ID after occlusion.
     """
 
-    def __init__(self, zones: dict[str, tuple[Point, ...]]) -> None:
+    def __init__(
+        self,
+        zones: dict[str, tuple[Point, ...]],
+        *,
+        track_unique_ids: bool = True,
+    ) -> None:
         if not zones:
             raise ValueError("At least one zone is required")
         for name, polygon in zones.items():
@@ -43,6 +48,7 @@ class ZoneCounter:
                 raise ValueError(f"Zone {name!r} needs at least 3 points")
 
         self._zones = zones
+        self._track_unique_ids = track_unique_ids
         self.current_counts: dict[str, int] = {name: 0 for name in zones}
         self.peak_counts: dict[str, int] = {name: 0 for name in zones}
         self.unique_track_ids: dict[str, set[int]] = {name: set() for name in zones}
@@ -55,7 +61,8 @@ class ZoneCounter:
         for name, polygon in self._zones.items():
             inside = [p for p in people if point_in_polygon(p.box.bottom_center, polygon)]
             people_by_zone[name] = inside
-            self.unique_track_ids[name].update(p.track_id for p in inside)
+            if self._track_unique_ids:
+                self.unique_track_ids[name].update(p.track_id for p in inside)
 
             count = len(inside)
             if count != self.current_counts[name]:

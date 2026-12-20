@@ -50,6 +50,11 @@ class Settings:
     # Input / output. `video_source` may be a file path or an RTSP/HTTP URL.
     video_source: str = str(PROJECT_ROOT / "data" / "raw" / "test.mp4")
     output_path: Path = PROJECT_ROOT / "data" / "output" / "tracked_video.mp4"
+    log_dir: Path = PROJECT_ROOT / "data" / "output" / "logs"
+
+    # 24/7 live-stream resilience (only used when `video_source` is a stream URL)
+    reconnect_delay_s: float = 3.0
+    max_reconnect_attempts: int = 0  # 0 = infinite retries
 
     # Model & tracker
     model_path: Path = PROJECT_ROOT / "models" / "yolo26n.pt"
@@ -141,6 +146,9 @@ _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "MIN_TRACK_SECONDS": ("min_track_seconds", float),
     "STAFF_WHITE_THRESHOLD": ("staff_white_threshold", float),
     "STAFF_CLASSIFIER_PATH": ("staff_classifier_path", _as_path),
+    "LOG_DIR": ("log_dir", _as_path),
+    "RECONNECT_DELAY_S": ("reconnect_delay_s", float),
+    "MAX_RECONNECT_ATTEMPTS": ("max_reconnect_attempts", int),
 }
 
 
