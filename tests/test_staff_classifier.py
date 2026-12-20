@@ -1,7 +1,7 @@
 import numpy as np
 
 from src.schemas import BoundingBox, TrackedPerson
-from src.staff_classifier import UniformStaffClassifier, white_uniform_ratio
+from src.staff_classifier import ModelStaffClassifier, UniformStaffClassifier, white_uniform_ratio
 
 
 def _make_frame_with_person(color_bgr: tuple[int, int, int]) -> np.ndarray:
@@ -65,3 +65,39 @@ def test_dark_suit_person_inside_staff_zone_is_marked_staff_and_sticky():
     customers, staff = classifier.classify(dark_frame, [stepped_out], frame_index=1)
     assert customers == []
     assert [p.track_id for p in staff] == [31]
+
+
+class _FakeProbs:
+    def __init__(self, p_customer: float, p_staff: float) -> None:
+        self.data = np.array([p_customer, p_staff], dtype=np.float32)
+
+
+class _FakeClsResult:
+    def __init__(self, p_staff: float) -> None:
+        self.probs = _FakeProbs(1.0 - p_staff, p_staff)
+
+
+class _FakeClsModel:
+    names = {0: "customer", 1: "staff"}
+
+    def __init__(self, sequence: list[list[float]]) -> None:
+        self._sequence = list(sequence)
+
+    def predict(self, crops, imgsz=128, device="cpu", verbose=False):
+        probs = self._sequence.pop(0)
+        return [_FakeClsResult(p) for p in probs]
+
+
+def test_model_staff_classifier_uses_per_track_voting():
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    person = TrackedPerson(7, BoundingBox(20, 10, 80, 90), 0.9)
+
+    # 3 strong staff predictions followed by 1 noisy customer prediction -> average still > 0.5
+    fake_model = _FakeClsModel([[0.9], [0.85], [0.95], [0.1]])
+    classifier = ModelStaffClassifier(model=fake_model, vote_window=5, threshold=0.5)
+
+    for idx in range(4):
+        customers, staff = classifier.classify(frame, [person], frame_index=idx)
+
+    assert customers == []
+    assert [p.track_id for p in staff] == [7]

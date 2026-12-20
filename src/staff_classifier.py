@@ -9,12 +9,24 @@ Fast, zero-model heuristic (<0.1 ms per person) suitable for 24/7 CCTV:
 
 from __future__ import annotations
 
+from collections import deque
+from typing import Protocol
+
 import cv2
 import numpy as np
 
 from src.config import STALE_TRACK_FRAMES
 from src.schemas import BoundingBox, Point, TrackedPerson
 from src.zones import point_in_polygon
+
+
+class StaffClassifier(Protocol):
+    def classify(
+        self,
+        frame: np.ndarray,
+        people: list[TrackedPerson],
+        frame_index: int,
+    ) -> tuple[list[TrackedPerson], list[TrackedPerson]]: ...
 
 # HSV thresholds for white / off-white chef uniforms under warm indoor shop lighting.
 MAX_WHITE_SATURATION = 115
@@ -108,4 +120,106 @@ class UniformStaffClassifier:
         for track_id in stale_ids:
             del self._last_seen[track_id]
             self._scores.pop(track_id, None)
+            self._zone_staff_ids.discard(track_id)
+
+
+def _crop_with_padding(frame: np.ndarray, box: BoundingBox, padding: float = 0.05) -> np.ndarray | None:
+    frame_h, frame_w = frame.shape[:2]
+    bw, bh = box.x2 - box.x1, box.y2 - box.y1
+    if bw <= 2 or bh <= 2:
+        return None
+    x1 = max(0, int(box.x1 - bw * padding))
+    y1 = max(0, int(box.y1 - bh * padding))
+    x2 = min(frame_w, int(box.x2 + bw * padding))
+    y2 = min(frame_h, int(box.y2 + bh * padding))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return frame[y1:y2, x1:x2]
+
+
+class ModelStaffClassifier:
+    """Classifies cropped people with a trained YOLO-cls model + per-track voting.
+
+    Runs ONE batched inference call per frame for all tracked people and averages
+    each track's recent `p(staff)` predictions over `vote_window` frames so the
+    role stays rock-solid even during brief occlusions or awkward angles.
+    """
+
+    def __init__(
+        self,
+        model,
+        device: str = "cpu",
+        image_size: int = 128,
+        threshold: float = 0.5,
+        vote_window: int = 15,
+        staff_zones: dict[str, tuple[Point, ...]] | None = None,
+    ) -> None:
+        names = {int(k): str(v).lower() for k, v in (getattr(model, "names", {}) or {}).items()}
+        staff_indices = [k for k, v in names.items() if v == "staff"]
+        if not staff_indices:
+            raise ValueError(f"Classifier model must have a 'staff' class; got {names}")
+
+        self._model = model
+        self._staff_idx = staff_indices[0]
+        self._device = device
+        self._image_size = image_size
+        self._threshold = threshold
+        self._vote_window = max(1, vote_window)
+        self._staff_zones = staff_zones or {}
+
+        self._votes: dict[int, deque[float]] = {}
+        self._zone_staff_ids: set[int] = set()
+        self._last_seen: dict[int, int] = {}
+
+    def classify(
+        self,
+        frame: np.ndarray,
+        people: list[TrackedPerson],
+        frame_index: int,
+    ) -> tuple[list[TrackedPerson], list[TrackedPerson]]:
+        if not people:
+            self._forget_stale(frame_index)
+            return [], []
+
+        crops: list[np.ndarray] = []
+        crop_people: list[TrackedPerson] = []
+        for person in people:
+            tid = person.track_id
+            self._last_seen[tid] = frame_index
+            if any(point_in_polygon(person.box.bottom_center, poly) for poly in self._staff_zones.values()):
+                self._zone_staff_ids.add(tid)
+            crop = _crop_with_padding(frame, person.box)
+            if crop is not None:
+                crops.append(crop)
+                crop_people.append(person)
+
+        if crops:
+            results = self._model.predict(
+                crops, imgsz=self._image_size, device=self._device, verbose=False
+            )
+            for person, res in zip(crop_people, results):
+                p_staff = float(res.probs.data[self._staff_idx].item())
+                history = self._votes.setdefault(person.track_id, deque(maxlen=self._vote_window))
+                history.append(p_staff)
+
+        customers: list[TrackedPerson] = []
+        staff: list[TrackedPerson] = []
+        for person in people:
+            tid = person.track_id
+            votes = self._votes.get(tid)
+            avg_p = (sum(votes) / len(votes)) if votes else 0.0
+            if tid in self._zone_staff_ids or avg_p >= self._threshold:
+                staff.append(person)
+            else:
+                customers.append(person)
+
+        self._forget_stale(frame_index)
+        return customers, staff
+
+    def _forget_stale(self, frame_index: int) -> None:
+        cutoff = frame_index - STALE_TRACK_FRAMES
+        stale_ids = [tid for tid, seen in self._last_seen.items() if seen < cutoff]
+        for track_id in stale_ids:
+            del self._last_seen[track_id]
+            self._votes.pop(track_id, None)
             self._zone_staff_ids.discard(track_id)

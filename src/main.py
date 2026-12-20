@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from src.config import PROJECT_ROOT, Settings, resolve_device
 from src.detector import load_yolo_model
 from src.pipeline import run_pipeline, save_events_csv, save_occupancy_csv
+from src.staff_classifier import ModelStaffClassifier
 from src.tracker import PersonTracker
 
 logger = logging.getLogger("remas")
@@ -64,7 +65,15 @@ def main() -> None:
         tracker_config=settings.tracker_config,
         iou=settings.iou,
     )
-    summary = run_pipeline(settings, tracker, show=args.show)
+    staff_classifier = None
+    if settings.staff_classifier_path is not None:
+        logger.info("Using trained staff classifier: %s", settings.staff_classifier_path)
+        staff_classifier = ModelStaffClassifier(
+            model=load_yolo_model(settings.staff_classifier_path),
+            device=settings.device,
+        )
+
+    summary = run_pipeline(settings, tracker, show=args.show, staff_classifier=staff_classifier)
 
     csv_path = settings.output_path.with_suffix(".events.csv")
     save_events_csv(summary, csv_path)

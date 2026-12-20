@@ -66,6 +66,9 @@ class Settings:
     # Upper-body white ratio above which a person is classified as white-uniform staff.
     # Set > 1.0 (e.g. 1.1) to disable staff filtering.
     staff_white_threshold: float = 0.40
+    # Optional trained crop classifier (e.g. models/staff_cls.pt). When set, replaces
+    # the color heuristic with batched neural classification + per-track voting.
+    staff_classifier_path: Path | None = None
 
     # Named polygon zones (fractions of frame width/height so they work at any
     # resolution). People whose feet fall inside a zone are counted live.
@@ -137,6 +140,7 @@ _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "PROCESS_FPS": ("process_fps", float),
     "MIN_TRACK_SECONDS": ("min_track_seconds", float),
     "STAFF_WHITE_THRESHOLD": ("staff_white_threshold", float),
+    "STAFF_CLASSIFIER_PATH": ("staff_classifier_path", _as_path),
 }
 
 

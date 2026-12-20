@@ -13,12 +13,13 @@ venv/
 
 # Large / private files stay out of git
 *.zip
-models/*.pt
+*.pt
 data/raw/*
 data/processed/*
 data/output/*
 data/dataset/
 data/crops/
+data/crops_split/
 data/eval/**/*.jpg
 data/eval/**/*.png
 !**/.gitkeep
