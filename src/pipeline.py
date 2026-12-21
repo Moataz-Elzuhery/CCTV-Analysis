@@ -80,6 +80,7 @@ def run_pipeline(
     dwell_csv_path: Path | None = None,
     stop_event: threading.Event | None = None,
     keep_history: bool = True,
+    append_csv: bool = False,
 ) -> RunSummary:
     summary = RunSummary()
 
@@ -88,6 +89,7 @@ def run_pipeline(
             settings.video_source,
             reconnect_delay_s=settings.reconnect_delay_s,
             max_reconnect_attempts=settings.max_reconnect_attempts,
+            stall_timeout_s=settings.stall_timeout_s,
             stop_event=stop_event,
         ) as reader:
             info = reader.info
@@ -150,7 +152,9 @@ def run_pipeline(
                     else None
                 )
                 events_sink = (
-                    stack.enter_context(StreamingEventsWriter(events_csv_path, info.fps))
+                    stack.enter_context(
+                        StreamingEventsWriter(events_csv_path, info.fps, append=append_csv)
+                    )
                     if events_csv_path is not None
                     else None
                 )
@@ -160,18 +164,23 @@ def run_pipeline(
                             occupancy_csv_path,
                             zones_px.keys(),
                             include_line_counts=line_counter is not None,
+                            append=append_csv,
                         )
                     )
                     if occupancy_csv_path is not None
                     else None
                 )
                 line_events_sink = (
-                    stack.enter_context(StreamingLineEventsWriter(line_events_csv_path, info.fps))
+                    stack.enter_context(
+                        StreamingLineEventsWriter(
+                            line_events_csv_path, info.fps, append=append_csv
+                        )
+                    )
                     if (line_events_csv_path is not None and line_counter is not None)
                     else None
                 )
                 dwell_sink = (
-                    stack.enter_context(StreamingDwellWriter(dwell_csv_path))
+                    stack.enter_context(StreamingDwellWriter(dwell_csv_path, append=append_csv))
                     if dwell_csv_path is not None
                     else None
                 )

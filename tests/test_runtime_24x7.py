@@ -200,3 +200,98 @@ def test_setup_logging_creates_rotating_log_file(tmp_path):
     log_file = setup_logging(tmp_path / "logs")
     assert log_file is not None
     assert log_file.exists()
+
+
+def test_streaming_csv_append_preserves_history_without_duplicate_header(tmp_path):
+    video = tmp_path / "in.mp4"
+    write_dummy_video(video, frames=12, size=(100, 100))  # 10 FPS = 1.2s
+    events_csv = tmp_path / "out" / "events.csv"
+    occupancy_csv = tmp_path / "out" / "occupancy.csv"
+    dwell_csv = tmp_path / "out" / "dwell.csv"
+    settings = Settings(
+        video_source=str(video),
+        output_path=tmp_path / "out" / "unused.mp4",
+        save_video=False,
+    )
+
+    # First run writes initial rows + header
+    run_pipeline(
+        settings,
+        _StandingCustomerTracker(),
+        events_csv_path=events_csv,
+        occupancy_csv_path=occupancy_csv,
+        dwell_csv_path=dwell_csv,
+        append_csv=True,
+    )
+    # Second run (simulating restart) appends rows without wiping history or repeating header
+    run_pipeline(
+        settings,
+        _StandingCustomerTracker(),
+        events_csv_path=events_csv,
+        occupancy_csv_path=occupancy_csv,
+        dwell_csv_path=dwell_csv,
+        append_csv=True,
+    )
+
+    occ_lines = occupancy_csv.read_text(encoding="utf-8").splitlines()
+    assert occ_lines[0] == "timestamp,time_s,customers,staff"
+    assert sum(1 for line in occ_lines if line.startswith("timestamp,")) == 1
+    occ_df = pd.read_csv(occupancy_csv)
+    assert len(occ_df) == 4  # 2 rows from run 1 + 2 rows from run 2
+
+    events_df = pd.read_csv(events_csv)
+    assert len(events_df) == 2  # 1 event from run 1 + 1 event from run 2
+
+
+def test_video_reader_retries_initial_rtsp_connection():
+    f1 = np.zeros((48, 64, 3), dtype=np.uint8)
+    captures = [
+        _FakeCapture([], opened=False),  # camera offline at startup
+        _FakeCapture([], opened=False),  # still offline
+        _FakeCapture([f1], opened=True), # comes online on 3rd try
+    ]
+    sleeps: list[float] = []
+
+    with VideoReader(
+        "rtsp://user:pass@10.0.0.5:554/stream1",
+        reconnect_delay_s=0.5,
+        max_reconnect_attempts=3,
+        threaded=False,
+        _capture_factory=lambda _: captures.pop(0) if captures else _FakeCapture([], False),
+        _sleep=sleeps.append,
+    ) as reader:
+        got = list(reader.frames())
+
+    assert len(got) == 1
+    assert sleeps[:2] == [0.5, 1.0]
+
+
+def test_video_reader_stall_watchdog_restarts_hung_stream():
+    release_hung = threading.Event()
+    fresh_frame = np.full((48, 64, 3), 7, dtype=np.uint8)
+
+    class _HungCapture(_FakeCapture):
+        def read(self):
+            release_hung.wait(timeout=2.0)
+            return False, None
+
+    captures = [
+        _HungCapture([]),             # hangs on read()
+        _FakeCapture([fresh_frame]),  # restarted capture returns fresh frame
+    ]
+    stop = threading.Event()
+
+    with VideoReader(
+        "rtsp://user:pass@10.0.0.5:554/stream1",
+        reconnect=True,
+        reconnect_delay_s=0.1,
+        stall_timeout_s=0.2,
+        threaded=True,
+        stop_event=stop,
+        _capture_factory=lambda _: captures.pop(0) if captures else _FakeCapture([], False),
+    ) as reader:
+        gen = reader.frames_with_index()
+        _, frame = next(gen)
+        assert int(frame[0, 0, 0]) == 7
+        stop.set()
+        release_hung.set()

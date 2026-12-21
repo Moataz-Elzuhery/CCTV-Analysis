@@ -9,7 +9,7 @@ from __future__ import annotations
 import csv
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, TextIO
 
 from src.schemas import CountEvent, DwellRecord, ZoneCountEvent
 
@@ -19,21 +19,33 @@ def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
+def _open_csv(path: Path, header: list[str], append: bool) -> tuple[TextIO, csv.writer]:
+    """Open a CSV in write or safe-append mode (writes header only when empty)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = "a" if append else "w"
+    needs_header = (not append) or (not path.exists()) or (path.stat().st_size == 0)
+    fh = path.open(mode, newline="", encoding="utf-8")
+    writer = csv.writer(fh)
+    if needs_header:
+        writer.writerow(header)
+        fh.flush()
+    return fh, writer
+
+
 class StreamingEventsWriter:
     """Streams `ZoneCountEvent` rows to `timestamp,frame_index,zone,count,time_s`."""
 
-    def __init__(self, path: Path, fps: float) -> None:
+    HEADER = ["timestamp", "frame_index", "zone", "count", "time_s"]
+
+    def __init__(self, path: Path, fps: float, *, append: bool = False) -> None:
         self._path = path
         self._fps = fps
+        self._append = append
         self._file = None
         self._writer = None
 
     def __enter__(self) -> "StreamingEventsWriter":
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = self._path.open("w", newline="", encoding="utf-8")
-        self._writer = csv.writer(self._file)
-        self._writer.writerow(["timestamp", "frame_index", "zone", "count", "time_s"])
-        self._file.flush()
+        self._file, self._writer = _open_csv(self._path, self.HEADER, self._append)
         return self
 
     def write(
@@ -77,22 +89,20 @@ class StreamingOccupancyWriter:
         zone_names: Iterable[str],
         *,
         include_line_counts: bool = False,
+        append: bool = False,
     ) -> None:
         self._path = path
         self._zone_names = list(zone_names)
         self._include_line_counts = include_line_counts
+        self._append = append
         self._file = None
         self._writer = None
 
     def __enter__(self) -> "StreamingOccupancyWriter":
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = self._path.open("w", newline="", encoding="utf-8")
-        self._writer = csv.writer(self._file)
         header = ["timestamp", "time_s", *self._zone_names, "staff"]
         if self._include_line_counts:
             header.extend(["entries", "exits"])
-        self._writer.writerow(header)
-        self._file.flush()
+        self._file, self._writer = _open_csv(self._path, header, self._append)
         return self
 
     def write(
@@ -126,18 +136,17 @@ class StreamingOccupancyWriter:
 class StreamingLineEventsWriter:
     """Streams `CountEvent` crossings to `timestamp,frame_index,track_id,direction,time_s`."""
 
-    def __init__(self, path: Path, fps: float) -> None:
+    HEADER = ["timestamp", "frame_index", "track_id", "direction", "time_s"]
+
+    def __init__(self, path: Path, fps: float, *, append: bool = False) -> None:
         self._path = path
         self._fps = fps
+        self._append = append
         self._file = None
         self._writer = None
 
     def __enter__(self) -> "StreamingLineEventsWriter":
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = self._path.open("w", newline="", encoding="utf-8")
-        self._writer = csv.writer(self._file)
-        self._writer.writerow(["timestamp", "frame_index", "track_id", "direction", "time_s"])
-        self._file.flush()
+        self._file, self._writer = _open_csv(self._path, self.HEADER, self._append)
         return self
 
     def write(
@@ -178,17 +187,14 @@ class StreamingDwellWriter:
 
     HEADER = ["zone", "track_id", "entered_at", "exited_at", "enter_time_s", "exit_time_s", "duration_s"]
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, append: bool = False) -> None:
         self._path = path
+        self._append = append
         self._file = None
         self._writer = None
 
     def __enter__(self) -> "StreamingDwellWriter":
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = self._path.open("w", newline="", encoding="utf-8")
-        self._writer = csv.writer(self._file)
-        self._writer.writerow(self.HEADER)
-        self._file.flush()
+        self._file, self._writer = _open_csv(self._path, self.HEADER, self._append)
         return self
 
     def write(self, records: Iterable[DwellRecord]) -> None:

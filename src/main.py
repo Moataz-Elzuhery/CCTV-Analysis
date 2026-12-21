@@ -43,6 +43,10 @@ def parse_args(defaults: Settings) -> argparse.Namespace:
         "--headless", action="store_true",
         help="24/7 server mode: no GUI windows, no MP4 output, bounded RAM, streaming CSVs",
     )
+    parser.add_argument(
+        "--append", action="store_true",
+        help="append to existing CSV files instead of overwriting (always enabled for live streams)",
+    )
     return parser.parse_args()
 
 
@@ -122,6 +126,7 @@ def main() -> None:
         dwell_csv_path=dwell_path,
         stop_event=stop_event,
         keep_history=not (headless or is_stream),
+        append_csv=args.append or is_stream,
     )
 
     zone_stats = " | ".join(

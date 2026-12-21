@@ -55,6 +55,7 @@ class Settings:
     # 24/7 live-stream resilience (only used when `video_source` is a stream URL)
     reconnect_delay_s: float = 3.0
     max_reconnect_attempts: int = 0  # 0 = infinite retries
+    stall_timeout_s: float = 15.0  # reconnect if no frame arrives for this long (0 = disabled)
 
     # Model & tracker
     model_path: Path = PROJECT_ROOT / "models" / "yolo26n.pt"
@@ -189,6 +190,7 @@ _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "LOG_DIR": ("log_dir", _as_path),
     "RECONNECT_DELAY_S": ("reconnect_delay_s", float),
     "MAX_RECONNECT_ATTEMPTS": ("max_reconnect_attempts", int),
+    "STALL_TIMEOUT_S": ("stall_timeout_s", float),
     "QUEUE_ZONE": ("queue_zone", _as_polygon),
     "ENTRY_LINE": ("entry_line", _as_entry_line),
 }
