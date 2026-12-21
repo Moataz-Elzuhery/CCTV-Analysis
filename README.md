@@ -27,14 +27,16 @@ copy .env.example .env            # لينكس: cp .env.example .env
 *(ملف `.env` متجاهل في git عشان باسوردات الكاميرات متترفعش أبدًا.)*
 
 ```env
-VIDEO_SOURCE=data/raw/test.mp4          # أو رابط RTSP بتاع الكاميرا
-MODEL_PATH=models/yolo26m.pt            # yolo26s.pt أسرع للـ CPU | yolo26m.pt أدق للـ GPU
+CAMERA_CONFIG=configs/cameras/cam04.json # ملف مناطق الكاميرا (لكل كاميرا ملف JSON مستقل)
+VIDEO_SOURCE=data/raw/test.mp4           # أو رابط RTSP بتاع الكاميرا
+MODEL_PATH=models/yolo26m.pt             # yolo26s.pt أسرع للـ CPU | yolo26m.pt أدق للـ GPU
 STAFF_CLASSIFIER_PATH=models/staff_cls.pt
 IMAGE_SIZE=960
-CONFIDENCE=0.30
+CONFIDENCE=0.20                          # يسمح لـ BoT-SORT باسترجاع الأشخاص المستخبية (track_low_thresh=0.1)
 IOU=0.5
-PROCESS_FPS=6                           # 6 فريم/ثانية = أسرع 4-5x وممتاز للـ 24/7
+PROCESS_FPS=6                            # 6 فريم/ثانية = أسرع 4-5x وممتاز للـ 24/7
 MIN_TRACK_SECONDS=0.5
+STALL_TIMEOUT_S=15.0                     # إعادة اتصال تلقائية لو بث الـ RTSP علّق
 ```
 
 ---
@@ -60,9 +62,9 @@ python -m src.main --video data/raw/test.mp4 --output data/output/clip1.mp4 --no
    ```powershell
    python -m src.main --show --no-video
    ```
-5. **شغّله 24/7 في وضع السيرفر (بدون نوافذ، بذاكرة محدودة، بكتابة لحظية للـ CSV، وإعادة اتصال تلقائي لو البث فصل):**
+5. **شغّله 24/7 في وضع السيرفر (بدون نوافذ، بذاكرة محدودة، بكتابة CSV لحظية مع `append` لمنع مسح التاريخ، إعادة محاولة عند بداية التشغيل + stall watchdog، وTCP افتراضي للـ RTSP):**
    ```powershell
-   python -m src.main --headless
+   python -m src.main --headless --camera-config configs/cameras/cam04.json
    ```
 
 ### المخرجات:
@@ -124,7 +126,7 @@ python -m tools.train_staff_classifier --data data/crops --out models/staff_cls.
 ```
 *(تأكد إن `STAFF_CLASSIFIER_PATH=models/staff_cls.pt` موجودة في `.env`.)*
 
-> **ملاحظة مهمة:** النسخة الحالية من `models/staff_cls.pt` متدرّبة على فيديو واحد (`test.mp4` — كاميرا واحدة وإضاءة واحدة). قبل الاعتماد عليها على كاميرات تانية أو إضاءة ليلية، اسحب مقاطع من أوقات وكاميرات مختلفة وأعد التدريب.
+> **ملاحظة مهمة:** النسخة الحالية من `models/staff_cls.pt` مبنية على **`yolov8s-cls.pt`** ومتدرّبة بـ **Lighting Augmentation** على مقطعين من كاميرا 04 (`test.mp4` ليل + `test2.mp4` صبح — 304 صورة: 195 `customer` و109 `staff`). السكربت بيقسّم الداتا الآن إلى **train / val / test** حسب `track_id` (`--val-ratio 0.15 --test-ratio 0.15`). قبل الاعتماد على كاميرات أخرى، أضف مقاطع من تلك الكاميرات وأعد التدريب.
 
 ---
 
@@ -153,6 +155,7 @@ python -m pytest
 configs/
   botsort_cctv.yaml          BoT-SORT + Re-ID لكاميرا CCTV ثابتة (الافتراضي)
   bytetrack_cctv.yaml        ByteTrack بديل
+  cameras/cam04.json         حدود مناطق كاميرا 04 (انسخه لأي كاميرا جديدة ومرّره بـ `--camera-config`)
 src/
   config.py                  الإعدادات المركزية والمناطق (Settings)
   schemas.py                 هياكل البيانات (BoundingBox, TrackedPerson, ZoneCountEvent ...)
@@ -176,8 +179,8 @@ tools/
   extract_crops.py           قص صور الأشخاص للفرز والتدريب
   train_staff_classifier.py  تدريب مصنّف staff/customer بتقسيم حسب الشخص
   extract_frames.py          استخراج فريمات كاملة مع pre-labeling اختياري
-  report.py                  توليد تقارير يومية (24h) أو كل شيفت (12h) وأوقات الذروة بالساعة
-tests/                       اختبارات شاملة (69 اختبار)
+  report.py                  توليد تقارير يومية (24h) أو كل شيفت (12h) وأوقات الذروة بالساعة (آمنة مع DST + تقرأ crossings.csv)
+tests/                       اختبارات شاملة (77 اختبار)
 ```
 
 ---

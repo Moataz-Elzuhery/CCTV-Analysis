@@ -1,9 +1,10 @@
+# Requires Python >=3.11 (tested on 3.12.10).
 # Install PyTorch FIRST using the command for your machine from https://pytorch.org
-# (on a GPU server choose the CUDA build), then: pip install -r requirements.txt
-ultralytics>=8.4
-opencv-python>=4.8
-numpy>=1.24
-pandas>=2.0
-lap>=0.5.12  # required by ByteTrack
-python-dotenv>=1.0
-pytest>=8.0
+# (on a GPU server choose the CUDA build, e.g. cu124), then: pip install -r requirements.txt
+ultralytics==8.4.239
+opencv-python==5.1.0.95
+numpy==2.5.5
+pandas==3.1.2
+lap==0.5.14  # required by ByteTrack
+python-dotenv==1.2.4
+pytest==9.2.0

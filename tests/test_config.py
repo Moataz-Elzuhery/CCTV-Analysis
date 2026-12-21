@@ -75,3 +75,23 @@ def test_queue_zone_parsing_adds_queue_to_zones_in_pixels():
 
     with pytest.raises(ValueError, match="QUEUE_ZONE"):
         Settings.from_env({"QUEUE_ZONE": "0.1,0.2;0.3,0.4"})
+
+
+def test_camera_config_json_overrides_zones_and_optional_fields(tmp_path):
+    cfg = tmp_path / "cam_test.json"
+    cfg.write_text(
+        """{
+            "name": "cam_test",
+            "zones": {"customers": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]},
+            "staff_zones": {"counter": [[0.0, 0.0], [0.1, 0.0], [0.1, 0.5], [0.0, 0.5]]},
+            "queue_zone": [[0.2, 0.2], [0.4, 0.2], [0.4, 0.5], [0.2, 0.5]],
+            "entry_line": [[0.1, 0.2], [0.5, 0.2]]
+        }""",
+        encoding="utf-8",
+    )
+    settings = Settings.from_env({"CAMERA_CONFIG": str(cfg)})
+    assert settings.camera_config == cfg
+    assert list(settings.zones.keys()) == ["customers"]
+    assert list(settings.staff_zones.keys()) == ["counter"]
+    assert settings.queue_zone == ((0.2, 0.2), (0.4, 0.2), (0.4, 0.5), (0.2, 0.5))
+    assert settings.entry_line == ((0.1, 0.2), (0.5, 0.2))

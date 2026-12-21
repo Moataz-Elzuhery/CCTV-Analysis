@@ -8,6 +8,7 @@ Where a value comes from (highest priority first):
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -78,6 +79,8 @@ class Settings:
     # the color heuristic with batched neural classification + per-track voting.
     staff_classifier_path: Path | None = None
 
+    # Optional per-camera JSON config (see configs/cameras/cam04.json).
+    camera_config: Path | None = None
     # Named polygon zones (fractions of frame width/height so they work at any
     # resolution). People whose feet fall inside a zone are counted live.
     zones: dict[str, tuple[Point, ...]] = field(
@@ -106,7 +109,24 @@ class Settings:
                 overrides[field_name] = parse(raw)
             except ValueError as error:
                 raise ValueError(f"Invalid value for {variable}: {raw!r}") from error
-        return replace(cls(), **overrides)
+        settings = replace(cls(), **overrides)
+        if settings.camera_config is not None:
+            settings = settings.with_camera_config(settings.camera_config)
+        return settings
+
+    def with_camera_config(self, config_path: Path) -> "Settings":
+        """Load per-camera polygons (`zones`, `staff_zones`, `queue_zone`, `entry_line`)."""
+        data = load_camera_config(config_path)
+        updates: dict[str, object] = {"camera_config": config_path}
+        if "zones" in data:
+            updates["zones"] = data["zones"]
+        if "staff_zones" in data:
+            updates["staff_zones"] = data["staff_zones"]
+        if "queue_zone" in data:
+            updates["queue_zone"] = data["queue_zone"]
+        if "entry_line" in data:
+            updates["entry_line"] = data["entry_line"]
+        return replace(self, **updates)
 
     def min_track_frames(self, fps: float) -> int:
         return max(1, round(self.min_track_seconds * fps))
@@ -175,8 +195,56 @@ def _as_polygon(value: str) -> tuple[Point, ...]:
     return tuple(points)
 
 
+def _to_polygon(raw_points: object, label: str) -> tuple[Point, ...]:
+    if not isinstance(raw_points, list) or len(raw_points) < 3:
+        raise ValueError(f"{label} must be a list of at least 3 [x, y] points")
+    points: list[Point] = []
+    for pt in raw_points:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise ValueError(f"Invalid point {pt!r} in {label}; expected [x, y]")
+        points.append((float(pt[0]), float(pt[1])))
+    return tuple(points)
+
+
+def load_camera_config(config_path: Path) -> dict[str, object]:
+    """Read a per-camera JSON config file and validate its polygons/entry line."""
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Camera config not found: {config_path}")
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Camera config must be a JSON object: {config_path}")
+
+    parsed: dict[str, object] = {}
+    if raw.get("zones") is not None:
+        if not isinstance(raw["zones"], dict) or not raw["zones"]:
+            raise ValueError("Camera config 'zones' must be a non-empty object")
+        parsed["zones"] = {
+            name: _to_polygon(pts, f"zones.{name}") for name, pts in raw["zones"].items()
+        }
+    if raw.get("staff_zones") is not None:
+        if not isinstance(raw["staff_zones"], dict):
+            raise ValueError("Camera config 'staff_zones' must be an object")
+        parsed["staff_zones"] = {
+            name: _to_polygon(pts, f"staff_zones.{name}")
+            for name, pts in raw["staff_zones"].items()
+        }
+    if "queue_zone" in raw and raw["queue_zone"] is not None:
+        parsed["queue_zone"] = _to_polygon(raw["queue_zone"], "queue_zone")
+    if "entry_line" in raw and raw["entry_line"] is not None:
+        line = raw["entry_line"]
+        if not isinstance(line, list) or len(line) != 2:
+            raise ValueError("Camera config 'entry_line' must be [[x1, y1], [x2, y2]]")
+        p1 = (float(line[0][0]), float(line[0][1]))
+        p2 = (float(line[1][0]), float(line[1][1]))
+        if p1 == p2:
+            raise ValueError("Camera config 'entry_line' endpoints must be distinct")
+        parsed["entry_line"] = (p1, p2)
+    return parsed
+
+
 # environment variable -> (Settings field, converter)
 _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
+    "CAMERA_CONFIG": ("camera_config", _as_path),
     "VIDEO_SOURCE": ("video_source", _as_video_source),
     "OUTPUT_PATH": ("output_path", _as_path),
     "MODEL_PATH": ("model_path", _as_path),

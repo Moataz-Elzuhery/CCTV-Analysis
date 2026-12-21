@@ -28,6 +28,10 @@ logger = logging.getLogger("remas")
 
 def parse_args(defaults: Settings) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Remas CCTV people tracking & counting")
+    parser.add_argument(
+        "--camera-config", type=Path, default=defaults.camera_config,
+        help="optional per-camera JSON config (e.g. configs/cameras/cam04.json)",
+    )
     parser.add_argument("--video", default=defaults.video_source, help="video file or RTSP URL")
     parser.add_argument("--output", type=Path, default=defaults.output_path)
     parser.add_argument("--model", type=Path, default=defaults.model_path)
@@ -80,6 +84,8 @@ def main() -> None:
         process_fps=args.process_fps,
         save_video=save_video,
     )
+    if args.camera_config is not None and args.camera_config != defaults.camera_config:
+        settings = settings.with_camera_config(args.camera_config)
 
     log_file = setup_logging(settings.log_dir)
     logger.info(

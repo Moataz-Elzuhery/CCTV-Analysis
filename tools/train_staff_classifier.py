@@ -34,14 +34,16 @@ def split_dataset_by_track(
     source_dir: Path,
     split_dir: Path,
     val_ratio: float = 0.2,
+    test_ratio: float = 0.0,
     seed: int = 42,
 ) -> dict[str, dict[str, int]]:
-    """Copy `<source_dir>/{staff,customer}` into `<split_dir>/{train,val}/{staff,customer}`."""
+    """Copy `<source_dir>/{staff,customer}` into `<split_dir>/{train,val[,test]}/{staff,customer}`."""
     if split_dir.exists():
         shutil.rmtree(split_dir)
 
+    splits = ("train", "val", "test") if test_ratio > 0 else ("train", "val")
     rng = random.Random(seed)
-    stats: dict[str, dict[str, int]] = {"train": {}, "val": {}}
+    stats: dict[str, dict[str, int]] = {s: {} for s in splits}
 
     for class_name in ("customer", "staff"):
         class_dir = source_dir / class_name
@@ -55,15 +57,24 @@ def split_dataset_by_track(
 
         group_keys = list(groups.keys())
         rng.shuffle(group_keys)
-        n_val = max(1, round(len(group_keys) * val_ratio)) if len(group_keys) > 1 else 0
-        val_keys = set(group_keys[:n_val])
+        n_groups = len(group_keys)
+        n_test = max(1, round(n_groups * test_ratio)) if (test_ratio > 0 and n_groups > 2) else 0
+        n_val = max(1, round(n_groups * val_ratio)) if (n_groups - n_test) > 1 else 0
 
-        for split_name in ("train", "val"):
+        test_keys = set(group_keys[:n_test])
+        val_keys = set(group_keys[n_test : n_test + n_val])
+
+        for split_name in splits:
             (split_dir / split_name / class_name).mkdir(parents=True, exist_ok=True)
             stats[split_name][class_name] = 0
 
         for key, files in groups.items():
-            target_split = "val" if key in val_keys else "train"
+            if key in test_keys:
+                target_split = "test"
+            elif key in val_keys:
+                target_split = "val"
+            else:
+                target_split = "train"
             for src_file in files:
                 shutil.copy2(src_file, split_dir / target_split / class_name / src_file.name)
                 stats[target_split][class_name] += 1
@@ -110,18 +121,26 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=PROJECT_ROOT / "models" / "staff_cls.pt")
     parser.add_argument(
         "--base",
-        default=str(PROJECT_ROOT / "models" / "yolo26n-cls.pt"),
+        default=str(PROJECT_ROOT / "models" / "yolov8s-cls.pt"),
         help="base Ultralytics cls weights",
     )
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--imgsz", type=int, default=128)
     parser.add_argument("--device", default="auto", help="auto | cpu | 0")
-    parser.add_argument("--val-ratio", type=float, default=0.2)
+    parser.add_argument("--val-ratio", type=float, default=0.15)
+    parser.add_argument(
+        "--test-ratio",
+        type=float,
+        default=0.15,
+        help="held-out test split by track (never used for epoch selection; 0 disables)",
+    )
     args = parser.parse_args()
 
     split_dir = args.data.parent / f"{args.data.name}_split"
-    stats = split_dataset_by_track(args.data, split_dir, val_ratio=args.val_ratio)
-    print(f"Split by track -> train: {stats['train']} | val: {stats['val']}")
+    stats = split_dataset_by_track(
+        args.data, split_dir, val_ratio=args.val_ratio, test_ratio=args.test_ratio
+    )
+    print(f"Split by track -> {stats}")
 
     from ultralytics import YOLO
 
@@ -153,6 +172,12 @@ def main() -> None:
     best_model = YOLO(str(args.out))
     img_acc, track_acc = evaluate_val_by_track(best_model, split_dir / "val", args.imgsz, device)
     print(f"Validation accuracy -> per-image: {img_acc:.1f}% | per-track vote: {track_acc:.1f}%")
+    test_dir = split_dir / "test"
+    if test_dir.is_dir():
+        test_img_acc, test_track_acc = evaluate_val_by_track(best_model, test_dir, args.imgsz, device)
+        print(
+            f"Held-out test accuracy -> per-image: {test_img_acc:.1f}% | per-track vote: {test_track_acc:.1f}%"
+        )
 
 
 if __name__ == "__main__":
