@@ -73,11 +73,14 @@ class UniformStaffClassifier:
         white_threshold: float = 0.40,
         smoothing: float = 0.25,
         staff_zones: dict[str, tuple[Point, ...]] | None = None,
+        staff_zone_confirm_frames: int = 3,
     ) -> None:
         self._threshold = white_threshold
         self._smoothing = smoothing
         self._staff_zones = staff_zones or {}
+        self._staff_zone_confirm_frames = max(1, staff_zone_confirm_frames)
         self._scores: dict[int, float] = {}
+        self._zone_hits: dict[int, int] = {}
         self._zone_staff_ids: set[int] = set()
         self._last_seen: dict[int, int] = {}
 
@@ -102,15 +105,19 @@ class UniformStaffClassifier:
             tid = person.track_id
             self._last_seen[tid] = frame_index
 
-            if self._in_staff_zone(person.box.bottom_center):
-                self._zone_staff_ids.add(tid)
+            in_zone_now = self._in_staff_zone(person.box.bottom_center)
+            if in_zone_now:
+                hits = self._zone_hits.get(tid, 0) + 1
+                self._zone_hits[tid] = hits
+                if hits >= self._staff_zone_confirm_frames:
+                    self._zone_staff_ids.add(tid)
 
             ratio = white_uniform_ratio(frame, person.box)
             prev = self._scores.get(tid)
             score = ratio if prev is None else (1.0 - self._smoothing) * prev + self._smoothing * ratio
             self._scores[tid] = score
 
-            if tid in self._zone_staff_ids or score >= self._threshold:
+            if in_zone_now or tid in self._zone_staff_ids or score >= self._threshold:
                 staff.append(person)
             else:
                 customers.append(person)
@@ -127,6 +134,7 @@ class UniformStaffClassifier:
         for track_id in stale_ids:
             del self._last_seen[track_id]
             self._scores.pop(track_id, None)
+            self._zone_hits.pop(track_id, None)
             self._zone_staff_ids.discard(track_id)
 
 
@@ -160,6 +168,7 @@ class ModelStaffClassifier:
         threshold: float = 0.5,
         vote_window: int = 15,
         staff_zones: dict[str, tuple[Point, ...]] | None = None,
+        staff_zone_confirm_frames: int = 3,
     ) -> None:
         names = {int(k): str(v).lower() for k, v in (getattr(model, "names", {}) or {}).items()}
         staff_indices = [k for k, v in names.items() if v == "staff"]
@@ -173,8 +182,10 @@ class ModelStaffClassifier:
         self._threshold = threshold
         self._vote_window = max(1, vote_window)
         self._staff_zones = staff_zones or {}
+        self._staff_zone_confirm_frames = max(1, staff_zone_confirm_frames)
 
         self._votes: dict[int, deque[float]] = {}
+        self._zone_hits: dict[int, int] = {}
         self._zone_staff_ids: set[int] = set()
         self._last_seen: dict[int, int] = {}
 
@@ -197,11 +208,16 @@ class ModelStaffClassifier:
 
         crops: list[np.ndarray] = []
         crop_people: list[TrackedPerson] = []
+        in_zone_now_ids: set[int] = set()
         for person in people:
             tid = person.track_id
             self._last_seen[tid] = frame_index
             if any(point_in_polygon(person.box.bottom_center, poly) for poly in self._staff_zones.values()):
-                self._zone_staff_ids.add(tid)
+                in_zone_now_ids.add(tid)
+                hits = self._zone_hits.get(tid, 0) + 1
+                self._zone_hits[tid] = hits
+                if hits >= self._staff_zone_confirm_frames:
+                    self._zone_staff_ids.add(tid)
             crop = _crop_with_padding(frame, person.box)
             if crop is not None:
                 crops.append(crop)
@@ -222,7 +238,7 @@ class ModelStaffClassifier:
             tid = person.track_id
             votes = self._votes.get(tid)
             avg_p = (sum(votes) / len(votes)) if votes else 0.0
-            if tid in self._zone_staff_ids or avg_p >= self._threshold:
+            if tid in in_zone_now_ids or tid in self._zone_staff_ids or avg_p >= self._threshold:
                 staff.append(person)
             else:
                 customers.append(person)
@@ -236,4 +252,5 @@ class ModelStaffClassifier:
         for track_id in stale_ids:
             del self._last_seen[track_id]
             self._votes.pop(track_id, None)
+            self._zone_hits.pop(track_id, None)
             self._zone_staff_ids.discard(track_id)

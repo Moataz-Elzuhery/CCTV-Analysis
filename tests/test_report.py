@@ -85,3 +85,29 @@ def test_build_report_12h_shift_splits_morning_and_evening():
 def test_build_report_rejects_invalid_window():
     with pytest.raises(ValueError, match="window"):
         build_report(_sample_occupancy(), window="abc")
+
+
+def test_build_report_handles_mixed_dst_offsets():
+    occ = pd.DataFrame(
+        [
+            {"timestamp": "2026-10-29T23:30:00+03:00", "time_s": 0.0, "customers": 3, "staff": 2},
+            {"timestamp": "2026-10-30T00:30:00+02:00", "time_s": 3600.0, "customers": 5, "staff": 2},
+        ]
+    )
+    result = build_report(occ, window="24h")
+    assert len(result.summary) >= 1
+    assert result.summary["customers_peak"].max() == 5
+
+
+def test_build_report_uses_crossings_csv_for_exact_entries_and_exits():
+    crossings = pd.DataFrame(
+        [
+            {"timestamp": "2026-12-21T09:00:05+02:00", "frame_index": 5, "track_id": 1, "direction": "entry", "time_s": 5.0},
+            {"timestamp": "2026-12-21T09:01:00+02:00", "frame_index": 60, "track_id": 2, "direction": "entry", "time_s": 60.0},
+            {"timestamp": "2026-12-21T09:05:00+02:00", "frame_index": 300, "track_id": 1, "direction": "exit", "time_s": 300.0},
+        ]
+    )
+    result = build_report(_sample_occupancy(), crossings_df=crossings, window="24h")
+    row = result.summary.iloc[0]
+    assert row["entries"] == 2
+    assert row["exits"] == 1

@@ -52,17 +52,26 @@ def test_dark_suit_person_inside_staff_zone_is_marked_staff_and_sticky():
     classifier = UniformStaffClassifier(
         white_threshold=0.40,
         staff_zones={"left_counter": counter_zone},
+        staff_zone_confirm_frames=3,
     )
 
-    # Standing behind counter -> marked as staff even in a dark suit
+    # 1 frame behind counter: treated as staff while inside, NOT sticky yet if they step out
     behind_counter = TrackedPerson(31, BoundingBox(5, 20, 35, 80), 0.9)
     customers, staff = classifier.classify(dark_frame, [behind_counter], frame_index=0)
+    assert customers == [] and [p.track_id for p in staff] == [31]
+    stepped_out_early = TrackedPerson(31, BoundingBox(45, 20, 75, 80), 0.9)
+    customers, staff = classifier.classify(dark_frame, [stepped_out_early], frame_index=1)
+    assert [p.track_id for p in customers] == [31] and staff == []
+
+    # 2 more frames behind counter (total 3) confirms sticky staff even in a dark suit
+    classifier.classify(dark_frame, [behind_counter], frame_index=2)
+    customers, staff = classifier.classify(dark_frame, [behind_counter], frame_index=3)
     assert customers == []
     assert [p.track_id for p in staff] == [31]
 
-    # Steps out slightly -> remains sticky as staff for the same track ID
+    # Steps out slightly -> now remains sticky as staff for the same track ID
     stepped_out = TrackedPerson(31, BoundingBox(45, 20, 75, 80), 0.9)
-    customers, staff = classifier.classify(dark_frame, [stepped_out], frame_index=1)
+    customers, staff = classifier.classify(dark_frame, [stepped_out], frame_index=4)
     assert customers == []
     assert [p.track_id for p in staff] == [31]
 
@@ -106,17 +115,27 @@ def test_model_staff_classifier_uses_per_track_voting():
 def test_model_staff_classifier_applies_staff_zones_set_after_init():
     frame = np.zeros((100, 100, 3), dtype=np.uint8)
     counter_zone = ((0.0, 20.0), (40.0, 20.0), (40.0, 95.0), (0.0, 95.0))
-    fake_model = _FakeClsModel([[0.05], [0.05]])  # model thinks they're a customer
-    classifier = ModelStaffClassifier(model=fake_model, vote_window=5, threshold=0.5)
+    fake_model = _FakeClsModel([[0.05], [0.05], [0.05], [0.05], [0.05]])
+    classifier = ModelStaffClassifier(
+        model=fake_model, vote_window=5, threshold=0.5, staff_zone_confirm_frames=3
+    )
     classifier.set_staff_zones({"left_counter": counter_zone})
 
     behind_counter = TrackedPerson(31, BoundingBox(5, 20, 35, 80), 0.9)
-    customers, staff = classifier.classify(frame, [behind_counter], frame_index=0)
-    assert customers == []
-    assert [p.track_id for p in staff] == [31]
-
-    # Sticky even after stepping outside the counter zone
     stepped_out = TrackedPerson(31, BoundingBox(45, 20, 75, 80), 0.9)
+
+    # 1 frame inside -> not sticky yet when stepping out
+    customers, staff = classifier.classify(frame, [behind_counter], frame_index=0)
+    assert customers == [] and [p.track_id for p in staff] == [31]
     customers, staff = classifier.classify(frame, [stepped_out], frame_index=1)
+    assert [p.track_id for p in customers] == [31] and staff == []
+
+    # 2 more frames inside (total 3) confirms sticky staff
+    classifier.classify(frame, [behind_counter], frame_index=2)
+    customers, staff = classifier.classify(frame, [behind_counter], frame_index=3)
+    assert customers == [] and [p.track_id for p in staff] == [31]
+
+    # Now sticky even after stepping outside the counter zone
+    customers, staff = classifier.classify(frame, [stepped_out], frame_index=4)
     assert customers == []
     assert [p.track_id for p in staff] == [31]

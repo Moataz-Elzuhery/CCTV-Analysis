@@ -29,7 +29,7 @@ class DwellTracker:
     def __init__(
         self,
         *,
-        exit_grace_s: float = 2.0,
+        exit_grace_s: float = 5.0,
         min_dwell_s: float = 1.0,
     ) -> None:
         self._exit_grace_s = max(0.0, exit_grace_s)

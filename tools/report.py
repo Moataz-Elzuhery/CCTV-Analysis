@@ -52,15 +52,27 @@ def _assign_window_start(
     return floored + offset
 
 
+def _parse_timestamps_dst_safe(series: pd.Series) -> pd.Series:
+    """Parse ISO-8601 timestamps safely across DST offset changes (e.g. +02:00 / +03:00)."""
+    first_valid = series.dropna()
+    target_tz = None
+    if not first_valid.empty:
+        sample_ts = pd.Timestamp(str(first_valid.iloc[0]))
+        target_tz = sample_ts.tzinfo
+    parsed_utc = pd.to_datetime(series, utc=True)
+    return parsed_utc.dt.tz_convert(target_tz) if target_tz is not None else parsed_utc.dt.tz_localize(None)
+
+
 def build_report(
     occupancy_df: pd.DataFrame,
     dwell_df: pd.DataFrame | None = None,
+    crossings_df: pd.DataFrame | None = None,
     *,
     window: str = "24h",
     shift_start_hour: int = 0,
     customer_col: str = "customers",
 ) -> ReportResult:
-    """Aggregate per-second occupancy + dwell CSVs into window summaries and peak hours."""
+    """Aggregate per-second occupancy + dwell (+ optional crossings) CSVs into window summaries."""
     window_hours = _parse_window_hours(window)
     if not (0 <= shift_start_hour <= 23):
         raise ValueError(f"--shift-start-hour must be between 0 and 23; got {shift_start_hour}")
@@ -70,7 +82,7 @@ def build_report(
 
     occ = occupancy_df.copy()
     if "timestamp" in occ.columns:
-        occ["_ts"] = pd.to_datetime(occ["timestamp"])
+        occ["_ts"] = _parse_timestamps_dst_safe(occ["timestamp"])
     elif "time_s" in occ.columns:
         base = pd.Timestamp.now().normalize()
         occ["_ts"] = base + pd.to_timedelta(occ["time_s"], unit="s")
@@ -109,8 +121,20 @@ def build_report(
     dwell: pd.DataFrame | None = None
     if dwell_df is not None and not dwell_df.empty and "entered_at" in dwell_df.columns:
         dwell = dwell_df.copy()
-        dwell["_ts"] = pd.to_datetime(dwell["entered_at"])
+        dwell["_ts"] = _parse_timestamps_dst_safe(dwell["entered_at"])
         dwell["_win"] = _assign_window_start(dwell["_ts"], window_hours, shift_start_hour)
+
+    # Prepare crossings DataFrame if provided (exact entry/exit counts without max-min undercounting)
+    crossings: pd.DataFrame | None = None
+    if (
+        crossings_df is not None
+        and not crossings_df.empty
+        and "timestamp" in crossings_df.columns
+        and "direction" in crossings_df.columns
+    ):
+        crossings = crossings_df.copy()
+        crossings["_ts"] = _parse_timestamps_dst_safe(crossings["timestamp"])
+        crossings["_win"] = _assign_window_start(crossings["_ts"], window_hours, shift_start_hour)
 
     # Windowed summary (24h daily / 12h shift / 1h)
     occ["_win"] = _assign_window_start(occ["_ts"], window_hours, shift_start_hour)
@@ -142,10 +166,15 @@ def build_report(
             row["staff_avg"] = round(float(grp["staff"].mean()), 2)
             row["staff_peak"] = int(grp["staff"].max())
 
-        if has_entries:
-            row["entries"] = int(grp["entries"].max() - grp["entries"].min())
-        if has_exits:
-            row["exits"] = int(grp["exits"].max() - grp["exits"].min())
+        if crossings is not None:
+            w_cross = crossings[crossings["_win"] == win_start]
+            row["entries"] = int((w_cross["direction"] == "entry").sum())
+            row["exits"] = int((w_cross["direction"] == "exit").sum())
+        else:
+            if has_entries:
+                row["entries"] = int(grp["entries"].max() - grp["entries"].min())
+            if has_exits:
+                row["exits"] = int(grp["exits"].max() - grp["exits"].min())
 
         if dwell is not None:
             w_dwell = dwell[dwell["_win"] == win_start]
@@ -188,6 +217,12 @@ def parse_args() -> argparse.Namespace:
         help="optional path to *.dwell.csv (auto-detected next to occupancy CSV if omitted)",
     )
     parser.add_argument(
+        "--crossings",
+        type=Path,
+        default=None,
+        help="optional path to *.crossings.csv (auto-detected next to occupancy CSV if omitted)",
+    )
+    parser.add_argument(
         "--window",
         default="24h",
         help="summary window size: 24h (daily, default), 12h (shift), or 1h",
@@ -215,9 +250,23 @@ def main() -> None:
             dwell_path = candidate
 
     dwell_df = pd.read_csv(dwell_path) if (dwell_path is not None and dwell_path.is_file()) else None
+
+    crossings_path = args.crossings
+    if crossings_path is None:
+        stem = args.occupancy.name.replace(".occupancy.csv", ".crossings.csv")
+        candidate = args.occupancy.with_name(stem)
+        if candidate != args.occupancy and candidate.is_file():
+            crossings_path = candidate
+
+    crossings_df = (
+        pd.read_csv(crossings_path)
+        if (crossings_path is not None and crossings_path.is_file())
+        else None
+    )
     result = build_report(
         occupancy_df,
         dwell_df,
+        crossings_df,
         window=args.window,
         shift_start_hour=args.shift_start_hour,
     )

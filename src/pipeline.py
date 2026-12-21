@@ -219,7 +219,7 @@ def run_pipeline(
                                 summary.events.extend(stamped_events)
 
                         if line_counter is not None:
-                            crossings = line_counter.update(customers, frame_index)
+                            crossings = line_counter.update(customers, step_index)
                             if crossings:
                                 stamped_crossings = [replace(c, timestamp=ts) for c in crossings]
                                 if line_events_sink is not None:

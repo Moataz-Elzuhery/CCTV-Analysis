@@ -59,7 +59,9 @@ class Settings:
 
     # Model & tracker
     model_path: Path = PROJECT_ROOT / "models" / "yolo26n.pt"
-    confidence: float = 0.4
+    # Keep low enough (0.20) so BoT-SORT's second-stage recovery (`track_low_thresh: 0.1`)
+    # can re-associate briefly occluded people instead of dropping them before tracking.
+    confidence: float = 0.20
     iou: float = 0.5  # NMS overlap threshold (lower = fewer duplicate boxes on one person)
     image_size: int = 640
     device: str = "auto"  # "auto" | "cpu" | "0" (first GPU)
