@@ -41,16 +41,28 @@ def draw_people(
     staff_ids: set[int] | None = None,
 ) -> None:
     staff_ids = staff_ids or set()
+    # Number visible staff (Staff 1..K) and visible customers (ID 1..N) sequentially
+    # so displayed numbers NEVER exceed the number of people currently present.
+    visible_staff = sorted(p.track_id for p in people if p.track_id in staff_ids)
+    staff_slot = {tid: idx + 1 for idx, tid in enumerate(visible_staff)}
+
+    visible_customers = sorted(
+        p.track_id
+        for p in people
+        if p.track_id not in staff_ids and (in_zone_ids is None or p.track_id in in_zone_ids)
+    )
+    customer_slot = {tid: idx + 1 for idx, tid in enumerate(visible_customers)}
+
     for person in people:
         is_staff = person.track_id in staff_ids
         inside = not is_staff and (in_zone_ids is None or person.track_id in in_zone_ids)
 
         if is_staff:
-            color, label = BLUE, f"Staff {person.track_id}"
+            color, label = BLUE, f"Staff {staff_slot[person.track_id]}"
         elif inside:
-            color, label = GREEN, f"ID {person.track_id}"
+            color, label = GREEN, f"ID {customer_slot[person.track_id]}"
         else:
-            color, label = GRAY, f"ID {person.track_id}"
+            color, label = GRAY, "Outside"
 
         x1, y1, x2, y2 = person.box.as_int_tuple()
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
@@ -79,11 +91,17 @@ def draw_zone_counters(
     current_counts: dict[str, int],
     peak_counts: dict[str, int],
     staff_count: int | None = None,
+    total_customers: int | None = None,
     entries: int | None = None,
     exits: int | None = None,
 ) -> None:
     show_line = entries is not None and exits is not None
-    rows = len(current_counts) + (1 if staff_count is not None else 0) + (1 if show_line else 0)
+    rows = (
+        len(current_counts)
+        + (1 if total_customers is not None else 0)
+        + (1 if staff_count is not None else 0)
+        + (1 if show_line else 0)
+    )
     box_height = 16 + 30 * max(rows, 1)
     cv2.rectangle(frame, (0, 0), (310, box_height), BLACK, -1)
 
@@ -92,6 +110,10 @@ def draw_zone_counters(
         peak = peak_counts.get(name, current)
         text = f"{name}: {current} (peak {peak})"
         cv2.putText(frame, text, (10, 30 + row * 30), FONT, 0.75, YELLOW, 2)
+        row += 1
+
+    if total_customers is not None:
+        cv2.putText(frame, f"total: {total_customers}", (10, 30 + row * 30), FONT, 0.75, CYAN, 2)
         row += 1
 
     if staff_count is not None:

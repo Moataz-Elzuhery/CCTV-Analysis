@@ -150,6 +150,7 @@ def build_report(
         if dwell is not None:
             w_dwell = dwell[dwell["_win"] == win_start]
             cust_dwell = w_dwell[w_dwell["zone"] == customer_col]
+            row["total_customers"] = int(len(cust_dwell))
             row["dwell_visits"] = int(len(cust_dwell))
             row["dwell_avg_s"] = round(float(cust_dwell["duration_s"].mean()), 2) if len(cust_dwell) else 0.0
             row["dwell_max_s"] = round(float(cust_dwell["duration_s"].max()), 2) if len(cust_dwell) else 0.0

@@ -20,6 +20,7 @@ class _ActiveVisit:
     exited_at: str
     enter_time_s: float
     exit_time_s: float
+    counted: bool = False
 
 
 class DwellTracker:
@@ -35,11 +36,16 @@ class DwellTracker:
         self._min_dwell_s = max(0.0, min_dwell_s)
         # (zone, track_id) -> active visit
         self._active: dict[tuple[str, int], _ActiveVisit] = {}
+        self._zone_totals: dict[str, int] = {}
 
         # Running summary stats (O(1) memory even on 24/7 streams)
         self.completed_visits: int = 0
         self.total_dwell_s: float = 0.0
         self.max_dwell_s: float = 0.0
+
+    def zone_total(self, zone: str) -> int:
+        """Cumulative confirmed visits (>= min_dwell_s) seen in `zone` so far."""
+        return self._zone_totals.get(zone, 0)
 
     @property
     def avg_dwell_s(self) -> float:
@@ -61,15 +67,20 @@ class DwellTracker:
                 seen_keys.add(key)
                 visit = self._active.get(key)
                 if visit is None:
-                    self._active[key] = _ActiveVisit(
+                    visit = _ActiveVisit(
                         entered_at=timestamp,
                         exited_at=timestamp,
                         enter_time_s=time_s,
                         exit_time_s=time_s,
                     )
+                    self._active[key] = visit
                 else:
                     visit.exited_at = timestamp
                     visit.exit_time_s = time_s
+
+                if not visit.counted and (visit.exit_time_s - visit.enter_time_s) >= self._min_dwell_s:
+                    visit.counted = True
+                    self._zone_totals[zone] = self._zone_totals.get(zone, 0) + 1
 
         expired_keys = [
             key

@@ -139,8 +139,13 @@ def main() -> None:
         else ""
     )
     logger.info(
-        "Done: %d frames | %s | staff_peak=%d%s%s",
-        summary.frames_processed, zone_stats, summary.peak_staff, line_stats, dwell_stats,
+        "Done: %d frames | %s | total_customers=%d | staff_peak=%d%s%s",
+        summary.frames_processed,
+        zone_stats,
+        summary.total_customers,
+        summary.peak_staff,
+        line_stats,
+        dwell_stats,
     )
     video_info = str(settings.output_path) if settings.save_video else "(skipped)"
     crossings_info = f" | Crossings: {crossings_path}" if crossings_path is not None else ""

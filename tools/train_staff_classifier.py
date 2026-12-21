@@ -133,6 +133,13 @@ def main() -> None:
         imgsz=args.imgsz,
         batch=16,
         device=device,
+        # Strong lighting/color augmentation so the model generalizes across
+        # bright daylight, warm night indoor light, and different cameras.
+        hsv_h=0.02,
+        hsv_s=0.5,
+        hsv_v=0.45,
+        fliplr=0.5,
+        erasing=0.25,
         project=str(PROJECT_ROOT / "data" / "output" / "cls_runs"),
         name="staff_cls",
         exist_ok=True,

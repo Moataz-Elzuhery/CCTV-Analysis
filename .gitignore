@@ -18,8 +18,7 @@ data/raw/*
 data/processed/*
 data/output/*
 data/dataset/
-data/crops/
-data/crops_split/
+data/crops*/
 data/eval/**/*.jpg
 data/eval/**/*.png
 !**/.gitkeep

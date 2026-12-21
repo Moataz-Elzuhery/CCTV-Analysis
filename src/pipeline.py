@@ -49,6 +49,7 @@ class RunSummary:
     fps: float = 0.0
     peak_counts: dict[str, int] = field(default_factory=dict)
     peak_staff: int = 0
+    total_customers: int = 0
     entries: int = 0
     exits: int = 0
     dwell_visits: int = 0
@@ -251,6 +252,7 @@ def run_pipeline(
                                 counter.current_counts,
                                 counter.peak_counts,
                                 staff_count=len(staff),
+                                total_customers=dwell_tracker.zone_total("customers"),
                                 entries=line_counter.entries if line_counter is not None else None,
                                 exits=line_counter.exits if line_counter is not None else None,
                             )
@@ -284,6 +286,7 @@ def run_pipeline(
                             summary.dwell_records.extend(flushed_dwell)
 
         summary.peak_counts = dict(counter.peak_counts)
+        summary.total_customers = dwell_tracker.zone_total("customers")
         summary.dwell_visits = dwell_tracker.completed_visits
         summary.avg_dwell_s = dwell_tracker.avg_dwell_s
         summary.max_dwell_s = dwell_tracker.max_dwell_s

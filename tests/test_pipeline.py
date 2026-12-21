@@ -231,6 +231,7 @@ def test_pipeline_records_dwell_and_queue_zone_csv(tmp_path):
 
     assert summary.peak_counts["customers"] == 1
     assert summary.peak_counts["queue"] == 1
+    assert summary.total_customers == 1
     assert summary.dwell_visits == 2  # one visit in customers, one in queue
     assert summary.avg_dwell_s >= 2.0
 
