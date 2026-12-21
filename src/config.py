@@ -83,6 +83,12 @@ class Settings:
     staff_zones: dict[str, tuple[Point, ...]] = field(
         default_factory=lambda: dict(DEFAULT_STAFF_ZONES)
     )
+    # Optional cashier queue polygon (normalized 0-1 coordinates). When set,
+    # added as a `"queue"` zone for live queue length and waiting-time metrics.
+    queue_zone: tuple[Point, ...] | None = None
+    # Optional virtual entrance counting line ((x1, y1), (x2, y2)) in normalized 0-1
+    # coordinates. When set, confirmed customers crossing it increment entries/exits.
+    entry_line: tuple[Point, Point] | None = None
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "Settings":
@@ -103,9 +109,12 @@ class Settings:
         return max(1, round(self.min_track_seconds * fps))
 
     def zones_in_pixels(self, width: int, height: int) -> dict[str, tuple[Point, ...]]:
+        all_zones = dict(self.zones)
+        if self.queue_zone is not None:
+            all_zones["queue"] = self.queue_zone
         return {
             name: tuple((x * width, y * height) for x, y in polygon)
-            for name, polygon in self.zones.items()
+            for name, polygon in all_zones.items()
         }
 
     def staff_zones_in_pixels(self, width: int, height: int) -> dict[str, tuple[Point, ...]]:
@@ -113,6 +122,12 @@ class Settings:
             name: tuple((x * width, y * height) for x, y in polygon)
             for name, polygon in self.staff_zones.items()
         }
+
+    def entry_line_in_pixels(self, width: int, height: int) -> tuple[Point, Point] | None:
+        if self.entry_line is None:
+            return None
+        (x1, y1), (x2, y2) = self.entry_line
+        return (x1 * width, y1 * height), (x2 * width, y2 * height)
 
 
 def _as_path(value: str) -> Path:
@@ -132,6 +147,31 @@ def _as_tracker_config(value: str) -> str:
     return str(candidate) if candidate.is_file() else value
 
 
+def _as_entry_line(value: str) -> tuple[Point, Point]:
+    """Parse `x1,y1,x2,y2` (normalized 0-1 coordinates) into two line endpoints."""
+    parts = [p.strip() for p in value.split(",")]
+    if len(parts) != 4:
+        raise ValueError("Expected 4 comma-separated floats: x1,y1,x2,y2")
+    x1, y1, x2, y2 = (float(p) for p in parts)
+    if (x1, y1) == (x2, y2):
+        raise ValueError("Entry line endpoints must be two distinct points")
+    return (x1, y1), (x2, y2)
+
+
+def _as_polygon(value: str) -> tuple[Point, ...]:
+    """Parse `x1,y1;x2,y2;x3,y3;...` (normalized 0-1 coordinates) into a polygon."""
+    raw_points = [p.strip() for p in value.split(";") if p.strip()]
+    if len(raw_points) < 3:
+        raise ValueError("Expected at least 3 semicolon-separated x,y points")
+    points: list[Point] = []
+    for item in raw_points:
+        coords = [c.strip() for c in item.split(",")]
+        if len(coords) != 2:
+            raise ValueError(f"Invalid point {item!r}; expected x,y")
+        points.append((float(coords[0]), float(coords[1])))
+    return tuple(points)
+
+
 # environment variable -> (Settings field, converter)
 _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "VIDEO_SOURCE": ("video_source", _as_video_source),
@@ -149,6 +189,8 @@ _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "LOG_DIR": ("log_dir", _as_path),
     "RECONNECT_DELAY_S": ("reconnect_delay_s", float),
     "MAX_RECONNECT_ATTEMPTS": ("max_reconnect_attempts", int),
+    "QUEUE_ZONE": ("queue_zone", _as_polygon),
+    "ENTRY_LINE": ("entry_line", _as_entry_line),
 }
 
 

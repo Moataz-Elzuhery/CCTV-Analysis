@@ -2,7 +2,9 @@
 auto-reconnect, streaming CSV sinks, bounded memory, graceful stop, and rotating logs.
 """
 
+from datetime import datetime
 import threading
+import time
 
 import cv2
 import numpy as np
@@ -23,14 +25,24 @@ class _FakeCapture:
         self._frames = list(frames)
         self._opened = opened
         self.released = False
+        self.read_calls = 0
+        self.grab_calls = 0
 
     def isOpened(self) -> bool:
         return self._opened
 
     def read(self):
+        self.read_calls += 1
         if self._frames:
             return True, self._frames.pop(0)
         return False, None
+
+    def grab(self) -> bool:
+        self.grab_calls += 1
+        if self._frames:
+            self._frames.pop(0)
+            return True
+        return False
 
     def get(self, prop: int) -> float:
         if prop == cv2.CAP_PROP_FPS:
@@ -62,6 +74,7 @@ def test_video_reader_reconnects_automatically_on_flaky_rtsp():
         "rtsp://user:pass@10.0.0.5:554/stream1",
         reconnect_delay_s=1.0,
         max_reconnect_attempts=2,
+        threaded=False,
         _capture_factory=factory,
         _sleep=sleeps.append,
     ) as reader:
@@ -69,6 +82,55 @@ def test_video_reader_reconnects_automatically_on_flaky_rtsp():
 
     assert len(got) == 2
     assert sleeps[:2] == [1.0, 2.0]  # exponential backoff
+
+
+def test_video_reader_threaded_keeps_latest_frame_and_drops_stale():
+    """On a live stream, a slow consumer receives the newest frame rather than stale buffered ones."""
+    frames = [np.full((48, 64, 3), i, dtype=np.uint8) for i in range(6)]
+    first_delivered = threading.Event()
+    release_rest = threading.Event()
+
+    class _PacedCapture(_FakeCapture):
+        def read(self):
+            if len(self._frames) < 6:
+                release_rest.wait(timeout=2.0)
+            return super().read()
+
+    with VideoReader(
+        "rtsp://user:pass@10.0.0.5:554/stream1",
+        reconnect=False,
+        threaded=True,
+        _capture_factory=lambda _: _PacedCapture(frames),
+    ) as reader:
+        gen = reader.frames_with_index()
+        seq0, f0 = next(gen)
+        assert seq0 == 0 and int(f0[0, 0, 0]) == 0
+
+        # Let the background thread race ahead through frames 1..5 while consumer is "busy"
+        release_rest.set()
+        time.sleep(0.05)
+
+        remaining = list(gen)
+        # Consumer must get the latest frame (value 5) and have skipped intermediate frames
+        assert remaining
+        last_seq, last_frame = remaining[-1]
+        assert last_seq == 5 and int(last_frame[0, 0, 0]) == 5
+        assert len(remaining) < 5
+
+
+def test_video_reader_uses_grab_for_skipped_frames(tmp_path):
+    dummy_file = tmp_path / "local.mp4"
+    dummy_file.write_bytes(b"")
+    frames = [np.full((48, 64, 3), i, dtype=np.uint8) for i in range(9)]
+    cap = _FakeCapture(frames)
+
+    with VideoReader(str(dummy_file), _capture_factory=lambda _: cap) as reader:
+        got = list(reader.frames_with_index(stride=3))
+
+    assert [idx for idx, _ in got] == [0, 3, 6]
+    assert [int(f[0, 0, 0]) for _, f in got] == [0, 3, 6]
+    assert cap.grab_calls == 6
+    assert cap.read_calls == 4  # 3 decoded frames + 1 final EOF read
 
 
 def test_video_reader_exits_cleanly_when_stop_event_is_set():
@@ -117,13 +179,21 @@ def test_pipeline_24x7_streams_csvs_with_bounded_memory(tmp_path):
     assert summary.unique_track_ids == {}
     assert summary.peak_counts == {"customers": 1}
 
-    # All rows were streamed directly to disk
+    # All rows were streamed directly to disk with real ISO-8601 timestamps
     events_df = pd.read_csv(events_csv)
+    assert list(events_df.columns) == ["timestamp", "frame_index", "zone", "count", "time_s"]
+    assert all(datetime.fromisoformat(ts) for ts in events_df["timestamp"])
     assert list(events_df["zone"]) == ["customers"]
     assert list(events_df["count"]) == [1]
 
     occ_df = pd.read_csv(occupancy_csv)
-    assert occ_df.to_dict("list") == {"time_s": [0.0, 1.0], "customers": [0, 1], "staff": [0, 0]}
+    assert list(occ_df.columns) == ["timestamp", "time_s", "customers", "staff"]
+    assert all(datetime.fromisoformat(ts) for ts in occ_df["timestamp"])
+    assert occ_df[["time_s", "customers", "staff"]].to_dict("list") == {
+        "time_s": [0.0, 1.0],
+        "customers": [0, 1],
+        "staff": [0, 0],
+    }
 
 
 def test_setup_logging_creates_rotating_log_file(tmp_path):

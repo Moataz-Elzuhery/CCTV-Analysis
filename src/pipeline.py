@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -15,13 +16,21 @@ import numpy as np
 import pandas as pd
 
 from src.config import Settings
-from src.csv_sinks import StreamingEventsWriter, StreamingOccupancyWriter
-from src.schemas import TrackedPerson, ZoneCountEvent
+from src.counter import LineCounter
+from src.csv_sinks import (
+    StreamingDwellWriter,
+    StreamingEventsWriter,
+    StreamingLineEventsWriter,
+    StreamingOccupancyWriter,
+    now_iso,
+)
+from src.dwell import DwellTracker
+from src.schemas import CountEvent, DwellRecord, OccupancySample, TrackedPerson, ZoneCountEvent
 from src.staff_classifier import StaffClassifier, UniformStaffClassifier
 from src.track_filter import TrackConfirmer
 from src.video_reader import VideoReader
 from src.video_writer import VideoWriter
-from src.visualizer import BLUE, draw_people, draw_zone_counters, draw_zones
+from src.visualizer import BLUE, draw_entry_line, draw_people, draw_zone_counters, draw_zones
 from src.zones import ZoneCounter
 
 logger = logging.getLogger(__name__)
@@ -40,9 +49,16 @@ class RunSummary:
     fps: float = 0.0
     peak_counts: dict[str, int] = field(default_factory=dict)
     peak_staff: int = 0
+    entries: int = 0
+    exits: int = 0
+    dwell_visits: int = 0
+    avg_dwell_s: float = 0.0
+    max_dwell_s: float = 0.0
     unique_track_ids: dict[str, set[int]] = field(default_factory=dict)
     events: list[ZoneCountEvent] = field(default_factory=list)
-    occupancy: list[tuple[float, dict[str, int]]] = field(default_factory=list)
+    line_events: list[CountEvent] = field(default_factory=list)
+    dwell_records: list[DwellRecord] = field(default_factory=list)
+    occupancy: list[OccupancySample] = field(default_factory=list)
 
 
 def _frame_stride(source_fps: float, target_fps: float) -> int:
@@ -59,6 +75,8 @@ def run_pipeline(
     *,
     events_csv_path: Path | None = None,
     occupancy_csv_path: Path | None = None,
+    line_events_csv_path: Path | None = None,
+    dwell_csv_path: Path | None = None,
     stop_event: threading.Event | None = None,
     keep_history: bool = True,
 ) -> RunSummary:
@@ -74,27 +92,54 @@ def run_pipeline(
             info = reader.info
             summary.fps = info.fps
             stride = _frame_stride(info.fps, settings.process_fps)
-            effective_fps = info.fps / stride
-            if stride > 1:
+            effective_fps = (
+                min(info.fps, settings.process_fps)
+                if (reader.is_stream and settings.process_fps > 0)
+                else info.fps / stride
+            )
+            if not reader.is_stream and stride > 1:
                 logger.info(
-                    "Frame skipping enabled: 1 of every %d frames (%.1f -> %.1f FPS)",
+                    "Frame skipping enabled: 1 of every %d frames via grab() (%.1f -> %.1f FPS)",
                     stride, info.fps, effective_fps,
+                )
+            elif reader.is_stream:
+                logger.info(
+                    "Live stream latest-frame mode enabled (target %.1f FPS)",
+                    effective_fps,
                 )
 
             zones_px = settings.zones_in_pixels(info.width, info.height)
             staff_zones_px = settings.staff_zones_in_pixels(info.width, info.height)
+            entry_line_px = settings.entry_line_in_pixels(info.width, info.height)
+            line_counter = (
+                LineCounter(entry_line_px[0], entry_line_px[1])
+                if entry_line_px is not None
+                else None
+            )
             confirmer = TrackConfirmer(settings.min_track_frames(effective_fps))
-            classifier: StaffClassifier = (
-                staff_classifier
-                if staff_classifier is not None
-                else UniformStaffClassifier(
+            if staff_classifier is not None:
+                if (
+                    hasattr(staff_classifier, "set_staff_zones")
+                    and not getattr(staff_classifier, "staff_zones", None)
+                ):
+                    staff_classifier.set_staff_zones(staff_zones_px)
+                classifier: StaffClassifier = staff_classifier
+            else:
+                classifier = UniformStaffClassifier(
                     white_threshold=settings.staff_white_threshold,
                     staff_zones=staff_zones_px,
                 )
-            )
             counter = ZoneCounter(zones_px, track_unique_ids=keep_history)
+            dwell_tracker = DwellTracker()
 
+            min_interval_s = (
+                (1.0 / settings.process_fps)
+                if (reader.is_stream and settings.process_fps > 0)
+                else 0.0
+            )
+            stream_start_mono = time.monotonic()
             last_sampled_sec = -1
+
             with ExitStack() as stack:
                 writer = (
                     stack.enter_context(
@@ -110,43 +155,82 @@ def run_pipeline(
                 )
                 occupancy_sink = (
                     stack.enter_context(
-                        StreamingOccupancyWriter(occupancy_csv_path, zones_px.keys())
+                        StreamingOccupancyWriter(
+                            occupancy_csv_path,
+                            zones_px.keys(),
+                            include_line_counts=line_counter is not None,
+                        )
                     )
                     if occupancy_csv_path is not None
                     else None
                 )
+                line_events_sink = (
+                    stack.enter_context(StreamingLineEventsWriter(line_events_csv_path, info.fps))
+                    if (line_events_csv_path is not None and line_counter is not None)
+                    else None
+                )
+                dwell_sink = (
+                    stack.enter_context(StreamingDwellWriter(dwell_csv_path))
+                    if dwell_csv_path is not None
+                    else None
+                )
 
                 try:
-                    for frame_index, frame in enumerate(reader.frames()):
+                    for frame_index, frame in reader.frames_with_index(stride=stride):
                         if stop_event is not None and stop_event.is_set():
                             logger.info("Stop signal received; exiting cleanly")
                             break
-                        if frame_index % stride != 0:
-                            continue
+
+                        iter_start_mono = time.monotonic()
+                        ts = now_iso()
+                        time_s = (
+                            round(iter_start_mono - stream_start_mono, 2)
+                            if reader.is_stream
+                            else round(frame_index / info.fps, 2)
+                        )
 
                         step_index = summary.frames_processed
                         confirmed = confirmer.filter(tracker.track(frame), step_index)
                         customers, staff = _split_roles(frame, confirmed, classifier, step_index)
                         update = counter.update(customers, frame_index)
 
-                        if update.events:
-                            if events_sink is not None:
-                                events_sink.write(update.events)
+                        completed_dwell = dwell_tracker.update(update.people_by_zone, time_s, ts)
+                        if completed_dwell:
+                            if dwell_sink is not None:
+                                dwell_sink.write(completed_dwell)
                             if keep_history:
-                                summary.events.extend(update.events)
+                                summary.dwell_records.extend(completed_dwell)
+
+                        if update.events:
+                            stamped_events = [replace(e, timestamp=ts) for e in update.events]
+                            if events_sink is not None:
+                                events_sink.write(stamped_events, time_s=time_s)
+                            if keep_history:
+                                summary.events.extend(stamped_events)
+
+                        if line_counter is not None:
+                            crossings = line_counter.update(customers, frame_index)
+                            if crossings:
+                                stamped_crossings = [replace(c, timestamp=ts) for c in crossings]
+                                if line_events_sink is not None:
+                                    line_events_sink.write(stamped_crossings, time_s=time_s)
+                                if keep_history:
+                                    summary.line_events.extend(stamped_crossings)
 
                         if len(staff) > summary.peak_staff:
                             summary.peak_staff = len(staff)
 
-                        current_sec = int(frame_index / info.fps)
+                        current_sec = int(time_s)
                         if current_sec > last_sampled_sec:
                             last_sampled_sec = current_sec
-                            time_s = round(frame_index / info.fps, 2)
                             snapshot = {**counter.current_counts, "staff": len(staff)}
+                            if line_counter is not None:
+                                snapshot["entries"] = line_counter.entries
+                                snapshot["exits"] = line_counter.exits
                             if occupancy_sink is not None:
-                                occupancy_sink.write(time_s, snapshot)
+                                occupancy_sink.write(time_s, snapshot, timestamp=ts)
                             if keep_history:
-                                summary.occupancy.append((time_s, snapshot))
+                                summary.occupancy.append(OccupancySample(ts, time_s, snapshot))
 
                         if writer is not None or show:
                             in_zone_ids = {
@@ -157,6 +241,8 @@ def run_pipeline(
                             staff_ids = {p.track_id for p in staff}
                             draw_zones(frame, zones_px)
                             draw_zones(frame, staff_zones_px, color=BLUE)
+                            if entry_line_px is not None:
+                                draw_entry_line(frame, entry_line_px[0], entry_line_px[1])
                             draw_people(
                                 frame, confirmed, in_zone_ids=in_zone_ids, staff_ids=staff_ids
                             )
@@ -165,6 +251,8 @@ def run_pipeline(
                                 counter.current_counts,
                                 counter.peak_counts,
                                 staff_count=len(staff),
+                                entries=line_counter.entries if line_counter is not None else None,
+                                exits=line_counter.exits if line_counter is not None else None,
                             )
                             if writer is not None:
                                 writer.write(frame)
@@ -175,10 +263,33 @@ def run_pipeline(
                         if show and _user_pressed_quit(frame):
                             logger.info("Stopped by user")
                             break
+
+                        if min_interval_s > 0.0:
+                            remaining = min_interval_s - (time.monotonic() - iter_start_mono)
+                            if remaining > 0.0:
+                                if stop_event is not None:
+                                    if stop_event.wait(remaining):
+                                        logger.info("Stop signal received; exiting cleanly")
+                                        break
+                                else:
+                                    time.sleep(remaining)
                 except KeyboardInterrupt:
                     logger.info("Interrupted by user (Ctrl+C); exiting cleanly")
+                finally:
+                    flushed_dwell = dwell_tracker.flush()
+                    if flushed_dwell:
+                        if dwell_sink is not None:
+                            dwell_sink.write(flushed_dwell)
+                        if keep_history:
+                            summary.dwell_records.extend(flushed_dwell)
 
         summary.peak_counts = dict(counter.peak_counts)
+        summary.dwell_visits = dwell_tracker.completed_visits
+        summary.avg_dwell_s = dwell_tracker.avg_dwell_s
+        summary.max_dwell_s = dwell_tracker.max_dwell_s
+        if line_counter is not None:
+            summary.entries = line_counter.entries
+            summary.exits = line_counter.exits
         if keep_history:
             summary.unique_track_ids = {
                 name: set(ids) for name, ids in counter.unique_track_ids.items()
@@ -191,10 +302,10 @@ def run_pipeline(
 
 
 def save_events_csv(summary: RunSummary, csv_path: Path) -> None:
-    """Save every zone-occupancy change: frame_index, zone, count, time_s."""
+    """Save every zone-occupancy change: timestamp, frame_index, zone, count, time_s."""
     events = pd.DataFrame(
-        [(e.frame_index, e.zone, e.count) for e in summary.events],
-        columns=["frame_index", "zone", "count"],
+        [(e.timestamp, e.frame_index, e.zone, e.count) for e in summary.events],
+        columns=["timestamp", "frame_index", "zone", "count"],
     )
     if summary.fps > 0:
         events["time_s"] = (events["frame_index"] / summary.fps).round(2)
@@ -205,10 +316,34 @@ def save_events_csv(summary: RunSummary, csv_path: Path) -> None:
 
 
 def save_occupancy_csv(summary: RunSummary, csv_path: Path) -> None:
-    """Save per-second zone occupancy: time_s, <zone1>, ..., staff."""
-    rows = [{"time_s": time_s, **counts} for time_s, counts in summary.occupancy]
-    columns = ["time_s", *summary.peak_counts.keys(), "staff"]
-    df = pd.DataFrame(rows, columns=columns if rows else ["time_s"])
+    """Save per-second zone occupancy: timestamp, time_s, <zone1>, ..., staff[, entries, exits]."""
+    rows = [
+        {"timestamp": s.timestamp, "time_s": s.time_s, **s.counts}
+        for s in summary.occupancy
+    ]
+    columns = ["timestamp", "time_s", *summary.peak_counts.keys(), "staff"]
+    if rows and "entries" in rows[0]:
+        columns.extend(["entries", "exits"])
+    df = pd.DataFrame(rows, columns=columns if rows else ["timestamp", "time_s"])
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(csv_path, index=False)
+
+
+def save_dwell_csv(summary: RunSummary, csv_path: Path) -> None:
+    """Save completed per-customer dwell/waiting records."""
+    rows = [
+        {
+            "zone": r.zone,
+            "track_id": r.track_id,
+            "entered_at": r.entered_at,
+            "exited_at": r.exited_at,
+            "enter_time_s": r.enter_time_s,
+            "exit_time_s": r.exit_time_s,
+            "duration_s": r.duration_s,
+        }
+        for r in summary.dwell_records
+    ]
+    df = pd.DataFrame(rows, columns=StreamingDwellWriter.HEADER)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(csv_path, index=False)
 

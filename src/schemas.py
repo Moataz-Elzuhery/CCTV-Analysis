@@ -57,6 +57,7 @@ class CountEvent:
     frame_index: int
     track_id: int
     direction: Direction
+    timestamp: str = ""
 
 
 @dataclass(frozen=True)
@@ -66,3 +67,26 @@ class ZoneCountEvent:
     frame_index: int
     zone: str
     count: int
+    timestamp: str = ""
+
+
+@dataclass(frozen=True)
+class OccupancySample:
+    """Per-second occupancy snapshot with wall-clock ISO timestamp and relative seconds."""
+
+    timestamp: str
+    time_s: float
+    counts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class DwellRecord:
+    """Completed visit of a tracked customer inside a zone (e.g. `customers` or `queue`)."""
+
+    zone: str
+    track_id: int
+    entered_at: str
+    exited_at: str
+    enter_time_s: float
+    exit_time_s: float
+    duration_s: float

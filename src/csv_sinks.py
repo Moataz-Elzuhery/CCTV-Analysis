@@ -7,14 +7,20 @@ Ctrl+C never loses previously recorded counts.
 from __future__ import annotations
 
 import csv
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
-from src.schemas import ZoneCountEvent
+from src.schemas import CountEvent, DwellRecord, ZoneCountEvent
+
+
+def now_iso() -> str:
+    """Current local wall-clock time as an ISO-8601 string with timezone offset."""
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
 class StreamingEventsWriter:
-    """Streams `ZoneCountEvent` rows to `frame_index,zone,count,time_s`."""
+    """Streams `ZoneCountEvent` rows to `timestamp,frame_index,zone,count,time_s`."""
 
     def __init__(self, path: Path, fps: float) -> None:
         self._path = path
@@ -26,17 +32,29 @@ class StreamingEventsWriter:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._file = self._path.open("w", newline="", encoding="utf-8")
         self._writer = csv.writer(self._file)
-        self._writer.writerow(["frame_index", "zone", "count", "time_s"])
+        self._writer.writerow(["timestamp", "frame_index", "zone", "count", "time_s"])
         self._file.flush()
         return self
 
-    def write(self, events: Iterable[ZoneCountEvent]) -> None:
+    def write(
+        self,
+        events: Iterable[ZoneCountEvent],
+        *,
+        time_s: float | None = None,
+        timestamp: str | None = None,
+    ) -> None:
         if self._writer is None or self._file is None:
             return
         wrote = False
         for event in events:
-            time_s = round(event.frame_index / self._fps, 2) if self._fps > 0 else 0.0
-            self._writer.writerow([event.frame_index, event.zone, event.count, time_s])
+            ts = event.timestamp or timestamp or now_iso()
+            if time_s is not None:
+                t_s = round(time_s, 2)
+            elif self._fps > 0:
+                t_s = round(event.frame_index / self._fps, 2)
+            else:
+                t_s = 0.0
+            self._writer.writerow([ts, event.frame_index, event.zone, event.count, t_s])
             wrote = True
         if wrote:
             self._file.flush()
@@ -50,11 +68,19 @@ class StreamingEventsWriter:
 
 
 class StreamingOccupancyWriter:
-    """Streams per-second occupancy snapshots to `time_s,<zone1>,...,staff`."""
+    """Streams per-second occupancy snapshots to `timestamp,time_s,<zone1>,...,staff`
+    (plus `,entries,exits` when an entry counting line is active)."""
 
-    def __init__(self, path: Path, zone_names: Iterable[str]) -> None:
+    def __init__(
+        self,
+        path: Path,
+        zone_names: Iterable[str],
+        *,
+        include_line_counts: bool = False,
+    ) -> None:
         self._path = path
         self._zone_names = list(zone_names)
+        self._include_line_counts = include_line_counts
         self._file = None
         self._writer = None
 
@@ -62,16 +88,126 @@ class StreamingOccupancyWriter:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._file = self._path.open("w", newline="", encoding="utf-8")
         self._writer = csv.writer(self._file)
-        self._writer.writerow(["time_s", *self._zone_names, "staff"])
+        header = ["timestamp", "time_s", *self._zone_names, "staff"]
+        if self._include_line_counts:
+            header.extend(["entries", "exits"])
+        self._writer.writerow(header)
         self._file.flush()
         return self
 
-    def write(self, time_s: float, counts: dict[str, int]) -> None:
+    def write(
+        self,
+        time_s: float,
+        counts: dict[str, int],
+        timestamp: str | None = None,
+    ) -> None:
         if self._writer is None or self._file is None:
             return
-        row = [time_s, *(counts.get(name, 0) for name in self._zone_names), counts.get("staff", 0)]
+        ts = timestamp or now_iso()
+        row = [
+            ts,
+            time_s,
+            *(counts.get(name, 0) for name in self._zone_names),
+            counts.get("staff", 0),
+        ]
+        if self._include_line_counts:
+            row.extend([counts.get("entries", 0), counts.get("exits", 0)])
         self._writer.writerow(row)
         self._file.flush()
+
+    def __exit__(self, *exc_info) -> None:
+        if self._file is not None:
+            self._file.flush()
+            self._file.close()
+            self._file = None
+            self._writer = None
+
+
+class StreamingLineEventsWriter:
+    """Streams `CountEvent` crossings to `timestamp,frame_index,track_id,direction,time_s`."""
+
+    def __init__(self, path: Path, fps: float) -> None:
+        self._path = path
+        self._fps = fps
+        self._file = None
+        self._writer = None
+
+    def __enter__(self) -> "StreamingLineEventsWriter":
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = self._path.open("w", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._file)
+        self._writer.writerow(["timestamp", "frame_index", "track_id", "direction", "time_s"])
+        self._file.flush()
+        return self
+
+    def write(
+        self,
+        events: Iterable[CountEvent],
+        *,
+        time_s: float | None = None,
+        timestamp: str | None = None,
+    ) -> None:
+        if self._writer is None or self._file is None:
+            return
+        wrote = False
+        for event in events:
+            ts = event.timestamp or timestamp or now_iso()
+            if time_s is not None:
+                t_s = round(time_s, 2)
+            elif self._fps > 0:
+                t_s = round(event.frame_index / self._fps, 2)
+            else:
+                t_s = 0.0
+            self._writer.writerow(
+                [ts, event.frame_index, event.track_id, event.direction.value, t_s]
+            )
+            wrote = True
+        if wrote:
+            self._file.flush()
+
+    def __exit__(self, *exc_info) -> None:
+        if self._file is not None:
+            self._file.flush()
+            self._file.close()
+            self._file = None
+            self._writer = None
+
+
+class StreamingDwellWriter:
+    """Streams completed `DwellRecord` visits to CSV with immediate flush."""
+
+    HEADER = ["zone", "track_id", "entered_at", "exited_at", "enter_time_s", "exit_time_s", "duration_s"]
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._file = None
+        self._writer = None
+
+    def __enter__(self) -> "StreamingDwellWriter":
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = self._path.open("w", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._file)
+        self._writer.writerow(self.HEADER)
+        self._file.flush()
+        return self
+
+    def write(self, records: Iterable[DwellRecord]) -> None:
+        if self._writer is None or self._file is None:
+            return
+        wrote = False
+        for rec in records:
+            self._writer.writerow([
+                rec.zone,
+                rec.track_id,
+                rec.entered_at,
+                rec.exited_at,
+                rec.enter_time_s,
+                rec.exit_time_s,
+                rec.duration_s,
+            ])
+            wrote = True
+        if wrote:
+            self._file.flush()
 
     def __exit__(self, *exc_info) -> None:
         if self._file is not None:

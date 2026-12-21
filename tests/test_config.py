@@ -52,3 +52,26 @@ def test_min_track_seconds_is_converted_to_frames_for_any_fps():
     assert settings.min_track_frames(fps=30) == 15
     assert settings.min_track_frames(fps=10) == 5
     assert Settings(min_track_seconds=0).min_track_frames(fps=30) == 1  # never below 1
+
+
+def test_entry_line_parsing_and_pixel_conversion():
+    settings = Settings.from_env({"ENTRY_LINE": "0.1, 0.2, 0.8, 0.2"})
+    assert settings.entry_line == ((0.1, 0.2), (0.8, 0.2))
+    assert settings.entry_line_in_pixels(1000, 500) == ((100.0, 100.0), (800.0, 100.0))
+
+    with pytest.raises(ValueError, match="ENTRY_LINE"):
+        Settings.from_env({"ENTRY_LINE": "0.1,0.2,0.3"})
+
+    with pytest.raises(ValueError, match="ENTRY_LINE"):
+        Settings.from_env({"ENTRY_LINE": "0.5,0.5,0.5,0.5"})
+
+
+def test_queue_zone_parsing_adds_queue_to_zones_in_pixels():
+    settings = Settings.from_env({"QUEUE_ZONE": "0.1,0.2; 0.3,0.2; 0.3,0.5; 0.1,0.5"})
+    assert settings.queue_zone == ((0.1, 0.2), (0.3, 0.2), (0.3, 0.5), (0.1, 0.5))
+    zones_px = settings.zones_in_pixels(100, 100)
+    assert "customers" in zones_px
+    assert zones_px["queue"] == ((10.0, 20.0), (30.0, 20.0), (30.0, 50.0), (10.0, 50.0))
+
+    with pytest.raises(ValueError, match="QUEUE_ZONE"):
+        Settings.from_env({"QUEUE_ZONE": "0.1,0.2;0.3,0.4"})

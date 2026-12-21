@@ -108,7 +108,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train Phase-3 staff/customer crop classifier")
     parser.add_argument("--data", type=Path, default=PROJECT_ROOT / "data" / "crops")
     parser.add_argument("--out", type=Path, default=PROJECT_ROOT / "models" / "staff_cls.pt")
-    parser.add_argument("--base", default="yolo26n-cls.pt", help="base Ultralytics cls weights")
+    parser.add_argument(
+        "--base",
+        default=str(PROJECT_ROOT / "models" / "yolo26n-cls.pt"),
+        help="base Ultralytics cls weights",
+    )
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--imgsz", type=int, default=128)
     parser.add_argument("--device", default="auto", help="auto | cpu | 0")

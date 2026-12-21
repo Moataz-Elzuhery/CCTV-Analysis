@@ -66,8 +66,10 @@ python -m src.main --video data/raw/test.mp4 --output data/output/clip1.mp4 --no
    ```
 
 ### المخرجات:
-* `data/output/tracked_video.occupancy.csv` ← عدد الـ `customers` والـ `staff` كل ثانية (بيتكتب لحظيًا مع `flush`).
-* `data/output/tracked_video.events.csv` ← لحظات تغيّر العدد في كل منطقة.
+* `data/output/tracked_video.occupancy.csv` ← عدد الـ `customers` والـ `staff` كل ثانية مع عمود `timestamp` بوقت وتاريخ حقيقيين ISO-8601 وعمود `time_s` (بيتكتب لحظيًا مع `flush`).
+* `data/output/tracked_video.events.csv` ← لحظات تغيّر العدد في كل منطقة مع `timestamp` حقيقي و`frame_index` و`time_s`.
+* `data/output/tracked_video.dwell.csv` ← مدة بقاء/انتظار كل زبون في المحل (وفي منطقة الطابور `queue` عند ضبط `QUEUE_ZONE`).
+* `data/output/tracked_video.crossings.csv` ← لحظات دخول/خروج الزبائن (يظهر تلقائيًا عند ضبط `ENTRY_LINE=x1,y1,x2,y2` في `.env`).
 * `data/output/logs/remas.log` ← سجل التشغيل بتدوير تلقائي (حد أقصى ~60 MB، وباسورد الـ RTSP مخفي تلقائيًا `rtsp://***@IP`).
 
 ---
@@ -97,6 +99,15 @@ python -m tools.evaluate compare --gt data/eval/clip1_gt.csv data/eval/clip2_gt.
 ```
 *(يتجاهل أول ثانيتين تسخين تلقائيًا `--skip-warmup 2.0`؛ لو عايز تشمل `t=0.0s` أضف `--skip-warmup 0`.)*
 
+### نتائج الـ Baseline على `clip1_gt.csv` (12 عينة بعد التسخين):
+| المرحلة | المقياس | MAE | Bias | MaxErr | Within ±1 |
+|---|---|---:|---:|---:|---:|
+| **Baseline** (`UniformStaffClassifier` ألوان + مناطق) | `customers` | 0.83 | +0.50 | 2 | 75.0% |
+| **Baseline** (`UniformStaffClassifier` ألوان + مناطق) | `staff` | 0.92 | -0.92 | 3 | 75.0% |
+| **المرحلة 3** (`ModelStaffClassifier` / `staff_cls.pt`) | `customers` | **0.50** | **+0.00** | 2 | **91.7%** |
+| **المرحلة 3** (`ModelStaffClassifier` / `staff_cls.pt`) | `staff` | **0.75** | **-0.42** | 2 | **91.7%** |
+| **الكل (Total)** | `total` | 0.58 | -0.42 | 2 | 91.7% |
+
 ---
 
 ## 6) تدريب أو تحديث مصنّف الموظفين/الزبائن (المرحلة 3)
@@ -113,9 +124,24 @@ python -m tools.train_staff_classifier --data data/crops --out models/staff_cls.
 ```
 *(تأكد إن `STAFF_CLASSIFIER_PATH=models/staff_cls.pt` موجودة في `.env`.)*
 
+> **ملاحظة مهمة:** النسخة الحالية من `models/staff_cls.pt` متدرّبة على فيديو واحد (`test.mp4` — كاميرا واحدة وإضاءة واحدة). قبل الاعتماد عليها على كاميرات تانية أو إضاءة ليلية، اسحب مقاطع من أوقات وكاميرات مختلفة وأعد التدريب.
+
 ---
 
-## 7) الاختبارات (تشتغل بدون GPU ولا موديل)
+## 7) تقارير الأعمال اليومية وأوقات الذروة (المرحلة 5 — `tools.report`)
+لتلخيص اليوم كله (أو كل 12 ساعة / كل ساعة) مع أوقات الذروة ومتوسط وأطول مدة انتظار:
+```powershell
+# تقرير يومي (24 ساعة) + جدول أوقات الذروة بالساعة:
+python -m tools.report --occupancy data/output/tracked_video.occupancy.csv --out data/output/daily_report.csv
+
+# تقرير كل شيفت (12 ساعة) يبدأ الساعة 8 صباحًا:
+python -m tools.report --occupancy data/output/tracked_video.occupancy.csv --window 12h --shift-start-hour 8
+```
+*(يلتقط ملف `.dwell.csv` تلقائيًا بجانب ملف الـ occupancy لحساب متوسط وأطول مدة انتظار. لتفعيل منطقة الطابور عند الكاشير أضف `QUEUE_ZONE=x1,y1;x2,y2;...` في `.env`.)*
+
+---
+
+## 8) الاختبارات (تشتغل بدون GPU ولا موديل)
 ```powershell
 python -m pytest
 ```
@@ -130,16 +156,17 @@ configs/
 src/
   config.py                  الإعدادات المركزية والمناطق (Settings)
   schemas.py                 هياكل البيانات (BoundingBox, TrackedPerson, ZoneCountEvent ...)
-  video_reader.py            قراءة فيديو أو RTSP مع إعادة اتصال تلقائي وإخفاء الباسورد
+  video_reader.py            قراءة فيديو (مع grab() لتخطي الفريمات) أو RTSP في thread منفصل يحتفظ بآخر فريم مع إعادة اتصال تلقائي
   video_writer.py            كتابة الفيديو المرسوم
-  csv_sinks.py               كتابة لحظية للـ CSV مع flush فوري للـ 24/7
+  csv_sinks.py               كتابة لحظية للـ CSV مع flush فوري وعمود timestamp حقيقي للـ 24/7
   logging_setup.py           تدوير تلقائي لملفات اللوج (RotatingFileHandler)
   detector.py                تحميل أوزان YOLO
   tracker.py                 تتبع الأشخاص (BoT-SORT / ByteTrack)
   track_filter.py            تصفية الـ IDs الشبحية القصيرة (TrackConfirmer)
-  staff_classifier.py        تصنيف موظف/زبون (ModelStaffClassifier بتصويت track + fallback ألوان)
+  staff_classifier.py        تصنيف موظف/زبون (ModelStaffClassifier بتصويت track + مناطق الموظفين، و UniformStaffClassifier كبديل ألوان عند عدم وجود موديل)
   zones.py                   عدّ الزبائن داخل مناطق مضلّعة (لحظي + Peak)
-  counter.py                 عدّ الدخول/الخروج بخط افتراضي (معزول حاليًا لمرحلة كاميرا الباب)
+  dwell.py                   حساب مدة بقاء/انتظار كل زبون في المحل والطابور (بذاكرة محدودة للـ 24/7)
+  counter.py                 عدّ الدخول/الخروج بخط افتراضي (LineCounter — يُفعَّل عبر `ENTRY_LINE` في `.env`)
   visualizer.py              الرسم على الفريم
   pipeline.py                مسار التشغيل الكامل
   main.py                    نقطة التشغيل (CLI + --headless + SIGTERM/Ctrl+C)
@@ -149,7 +176,8 @@ tools/
   extract_crops.py           قص صور الأشخاص للفرز والتدريب
   train_staff_classifier.py  تدريب مصنّف staff/customer بتقسيم حسب الشخص
   extract_frames.py          استخراج فريمات كاملة مع pre-labeling اختياري
-tests/                       اختبارات شاملة (56+ اختبار)
+  report.py                  توليد تقارير يومية (24h) أو كل شيفت (12h) وأوقات الذروة بالساعة
+tests/                       اختبارات شاملة (69 اختبار)
 ```
 
 ---
@@ -159,6 +187,6 @@ tests/                       اختبارات شاملة (56+ اختبار)
 - [x] **المرحلة 1:** أداة قياس الدقة (`tools/evaluate.py`) والـ Baseline
 - [x] **المرحلة 3:** مصنّف صور الأشخاص المقصوصة (`staff_cls.pt`) + التصويت على الـ track
 - [x] **المرحلة 4:** جاهزية 24/7 (RTSP reconnect، كتابة CSV لحظية، ذاكرة محدودة، لوج دوّار، `--headless`)
-- [ ] **المرحلة 5:** مقاييس الأعمال (الطابور عند الكاشير، مدة الانتظار، أوقات الذروة، وكاميرا الباب)
+- [x] **المرحلة 5:** مقاييس الأعمال (الطابور عند الكاشير، مدة الانتظار، أوقات الذروة وتقرير يومي/12 ساعة، وكاميرا الباب)
 - [ ] **المرحلة 6:** Backend (`PostgreSQL` + `FastAPI` + `Dashboard`)
 - [ ] **المرحلة 7:** النشر والتشغيل (`Docker + GPU`، مراقبة وتنبيهات، وإعادة التدريب)

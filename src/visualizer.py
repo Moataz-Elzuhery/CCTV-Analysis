@@ -59,13 +59,31 @@ def draw_people(
             cv2.circle(frame, _to_int(person.box.bottom_center), 4, YELLOW, -1)
 
 
+def draw_entry_line(
+    frame: np.ndarray,
+    line_start: Point,
+    line_end: Point,
+    color: tuple[int, int, int] = YELLOW,
+) -> None:
+    p1, p2 = _to_int(line_start), _to_int(line_end)
+    cv2.line(frame, p1, p2, color, 2)
+    cv2.circle(frame, p1, 5, color, -1)
+    cv2.circle(frame, p2, 5, color, -1)
+    mid_x = (p1[0] + p2[0]) // 2
+    mid_y = max((p1[1] + p2[1]) // 2 - 8, 16)
+    cv2.putText(frame, "ENTRY", (mid_x, mid_y), FONT, 0.55, color, 2)
+
+
 def draw_zone_counters(
     frame: np.ndarray,
     current_counts: dict[str, int],
     peak_counts: dict[str, int],
     staff_count: int | None = None,
+    entries: int | None = None,
+    exits: int | None = None,
 ) -> None:
-    rows = len(current_counts) + (1 if staff_count is not None else 0)
+    show_line = entries is not None and exits is not None
+    rows = len(current_counts) + (1 if staff_count is not None else 0) + (1 if show_line else 0)
     box_height = 16 + 30 * max(rows, 1)
     cv2.rectangle(frame, (0, 0), (310, box_height), BLACK, -1)
 
@@ -78,6 +96,12 @@ def draw_zone_counters(
 
     if staff_count is not None:
         cv2.putText(frame, f"staff: {staff_count}", (10, 30 + row * 30), FONT, 0.75, BLUE, 2)
+        row += 1
+
+    if show_line:
+        cv2.putText(
+            frame, f"in: {entries} | out: {exits}", (10, 30 + row * 30), FONT, 0.75, GREEN, 2
+        )
 
 
 def _to_int(point: Point) -> tuple[int, int]:

@@ -101,3 +101,22 @@ def test_model_staff_classifier_uses_per_track_voting():
 
     assert customers == []
     assert [p.track_id for p in staff] == [7]
+
+
+def test_model_staff_classifier_applies_staff_zones_set_after_init():
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    counter_zone = ((0.0, 20.0), (40.0, 20.0), (40.0, 95.0), (0.0, 95.0))
+    fake_model = _FakeClsModel([[0.05], [0.05]])  # model thinks they're a customer
+    classifier = ModelStaffClassifier(model=fake_model, vote_window=5, threshold=0.5)
+    classifier.set_staff_zones({"left_counter": counter_zone})
+
+    behind_counter = TrackedPerson(31, BoundingBox(5, 20, 35, 80), 0.9)
+    customers, staff = classifier.classify(frame, [behind_counter], frame_index=0)
+    assert customers == []
+    assert [p.track_id for p in staff] == [31]
+
+    # Sticky even after stepping outside the counter zone
+    stepped_out = TrackedPerson(31, BoundingBox(45, 20, 75, 80), 0.9)
+    customers, staff = classifier.classify(frame, [stepped_out], frame_index=1)
+    assert customers == []
+    assert [p.track_id for p in staff] == [31]

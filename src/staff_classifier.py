@@ -81,6 +81,13 @@ class UniformStaffClassifier:
         self._zone_staff_ids: set[int] = set()
         self._last_seen: dict[int, int] = {}
 
+    @property
+    def staff_zones(self) -> dict[str, tuple[Point, ...]]:
+        return self._staff_zones
+
+    def set_staff_zones(self, staff_zones: dict[str, tuple[Point, ...]]) -> None:
+        self._staff_zones = dict(staff_zones)
+
     def classify(
         self,
         frame: np.ndarray,
@@ -170,6 +177,13 @@ class ModelStaffClassifier:
         self._votes: dict[int, deque[float]] = {}
         self._zone_staff_ids: set[int] = set()
         self._last_seen: dict[int, int] = {}
+
+    @property
+    def staff_zones(self) -> dict[str, tuple[Point, ...]]:
+        return self._staff_zones
+
+    def set_staff_zones(self, staff_zones: dict[str, tuple[Point, ...]]) -> None:
+        self._staff_zones = dict(staff_zones)
 
     def classify(
         self,
