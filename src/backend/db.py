@@ -1,0 +1,115 @@
+"""Database models and session factory (PostgreSQL in production, SQLite for local dev).
+
+Set `DATABASE_URL` in `.env`:
+  * Production (external server): `postgresql://user:pass@localhost:5432/remas`
+  * Local laptop testing (default): `sqlite:///data/output/remas.db`
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from sqlalchemy import (
+    DateTime,
+    Float,
+    Integer,
+    String,
+    UniqueConstraint,
+    create_engine,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+
+from src.config import PROJECT_ROOT
+
+DEFAULT_SQLITE_PATH = PROJECT_ROOT / "data" / "output" / "remas.db"
+
+
+def get_database_url(database_url: str | None = None) -> str:
+    url = (database_url or os.environ.get("DATABASE_URL") or "").strip()
+    if url:
+        return url
+    DEFAULT_SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    return f"sqlite:///{DEFAULT_SQLITE_PATH.as_posix()}"
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class OccupancyRecord(Base):
+    __tablename__ = "occupancy_samples"
+    __table_args__ = (UniqueConstraint("camera", "timestamp", name="uq_occupancy_cam_ts"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    camera: Mapped[str] = mapped_column(String(64), index=True)
+    timestamp: Mapped[object] = mapped_column(DateTime(timezone=True), index=True)
+    time_s: Mapped[float] = mapped_column(Float, default=0.0)
+    customers: Mapped[int] = mapped_column(Integer, default=0)
+    staff: Mapped[int] = mapped_column(Integer, default=0)
+    queue: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    entries: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    exits: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class ZoneEventRecord(Base):
+    __tablename__ = "zone_events"
+    __table_args__ = (
+        UniqueConstraint("camera", "timestamp", "zone", "frame_index", name="uq_event_cam_ts_zone"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    camera: Mapped[str] = mapped_column(String(64), index=True)
+    timestamp: Mapped[object] = mapped_column(DateTime(timezone=True), index=True)
+    frame_index: Mapped[int] = mapped_column(Integer, default=0)
+    zone: Mapped[str] = mapped_column(String(64))
+    count: Mapped[int] = mapped_column(Integer, default=0)
+    time_s: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class DwellVisitRecord(Base):
+    __tablename__ = "dwell_visits"
+    __table_args__ = (
+        UniqueConstraint("camera", "zone", "track_id", "entered_at", name="uq_dwell_visit"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    camera: Mapped[str] = mapped_column(String(64), index=True)
+    zone: Mapped[str] = mapped_column(String(64), index=True)
+    track_id: Mapped[int] = mapped_column(Integer)
+    entered_at: Mapped[object] = mapped_column(DateTime(timezone=True), index=True)
+    exited_at: Mapped[object] = mapped_column(DateTime(timezone=True))
+    enter_time_s: Mapped[float] = mapped_column(Float, default=0.0)
+    exit_time_s: Mapped[float] = mapped_column(Float, default=0.0)
+    duration_s: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class LineCrossingRecord(Base):
+    __tablename__ = "line_crossings"
+    __table_args__ = (
+        UniqueConstraint(
+            "camera", "timestamp", "track_id", "direction", name="uq_crossing_cam_ts_tid_dir"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    camera: Mapped[str] = mapped_column(String(64), index=True)
+    timestamp: Mapped[object] = mapped_column(DateTime(timezone=True), index=True)
+    frame_index: Mapped[int] = mapped_column(Integer, default=0)
+    track_id: Mapped[int] = mapped_column(Integer)
+    direction: Mapped[str] = mapped_column(String(16))
+    time_s: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+def create_db_engine(database_url: str | None = None):
+    url = get_database_url(database_url)
+    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    return create_engine(url, future=True, connect_args=connect_args)
+
+
+def init_db(engine) -> None:
+    Base.metadata.create_all(engine)
+
+
+def make_session_factory(engine) -> sessionmaker:
+    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)

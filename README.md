@@ -143,7 +143,23 @@ python -m tools.report --occupancy data/output/tracked_video.occupancy.csv --win
 
 ---
 
-## 8) الاختبارات (تشتغل بدون GPU ولا موديل)
+## 8) الـ Backend والـ Dashboard (المرحلة 6 — `FastAPI` + `PostgreSQL/SQLite`)
+```powershell
+# 1) تثبيت مكتبات الـ Backend (على السيرفر مع PostgreSQL أضف psycopg[binary])
+pip install -r requirements-backend.txt
+
+# 2) تحميل ملفات الـ CSV إلى قاعدة البيانات (آمن للتكرار بدون double-insert)
+python -m src.backend.ingest --camera cam04 --occupancy data/output/tracked_video.occupancy.csv
+
+# 3) تشغيل الـ API ولوحة التحكم العربية (RTL):
+uvicorn src.backend.api:app --host 0.0.0.0 --port 8000
+# افتح المتصفح على: http://localhost:8000
+```
+*(افتراضياً يستخدم SQLite في `data/output/remas.db` للتجربة السريعة؛ على السيرفر الخارجي ضع `DATABASE_URL=postgresql://...` في `.env`.)*
+
+---
+
+## 9) الاختبارات (تشتغل بدون GPU ولا موديل)
 ```powershell
 python -m pytest
 ```
@@ -180,7 +196,7 @@ tools/
   train_staff_classifier.py  تدريب مصنّف staff/customer بتقسيم حسب الشخص
   extract_frames.py          استخراج فريمات كاملة مع pre-labeling اختياري
   report.py                  توليد تقارير يومية (24h) أو كل شيفت (12h) وأوقات الذروة بالساعة (آمنة مع DST + تقرأ crossings.csv)
-tests/                       اختبارات شاملة (77 اختبار)
+tests/                       اختبارات شاملة (81 اختبار)
 ```
 
 ---
@@ -191,5 +207,5 @@ tests/                       اختبارات شاملة (77 اختبار)
 - [x] **المرحلة 3:** مصنّف صور الأشخاص المقصوصة (`staff_cls.pt`) + التصويت على الـ track
 - [x] **المرحلة 4:** جاهزية 24/7 (RTSP reconnect، كتابة CSV لحظية، ذاكرة محدودة، لوج دوّار، `--headless`)
 - [x] **المرحلة 5:** مقاييس الأعمال (الطابور عند الكاشير، مدة الانتظار، أوقات الذروة وتقرير يومي/12 ساعة، وكاميرا الباب)
-- [ ] **المرحلة 6:** Backend (`PostgreSQL` + `FastAPI` + `Dashboard`)
+- [x] **المرحلة 6:** Backend (`PostgreSQL/SQLite` + `FastAPI` + `Dashboard` عربي RTL)
 - [ ] **المرحلة 7:** النشر والتشغيل (`Docker + GPU`، مراقبة وتنبيهات، وإعادة التدريب)

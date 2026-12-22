@@ -1,0 +1,397 @@
+"""FastAPI backend + built-in Arabic RTL analytics dashboard (Phase 6).
+
+Run locally (SQLite by default, or set DATABASE_URL for PostgreSQL):
+    uvicorn src.backend.api:app --host 0.0.0.0 --port 8000 --reload
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+from fastapi import Depends, FastAPI, Query
+from fastapi.responses import HTMLResponse
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session
+
+from src.backend.db import (
+    DwellVisitRecord,
+    LineCrossingRecord,
+    OccupancyRecord,
+    create_db_engine,
+    init_db,
+    make_session_factory,
+)
+from tools.report import DEFAULT_TZ, build_report
+
+
+def _load_frames(
+    session: Session,
+    camera: str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    occ_stmt = select(OccupancyRecord).order_by(OccupancyRecord.timestamp)
+    dwell_stmt = select(DwellVisitRecord).order_by(DwellVisitRecord.entered_at)
+    cross_stmt = select(LineCrossingRecord).order_by(LineCrossingRecord.timestamp)
+    if camera:
+        occ_stmt = occ_stmt.where(OccupancyRecord.camera == camera)
+        dwell_stmt = dwell_stmt.where(DwellVisitRecord.camera == camera)
+        cross_stmt = cross_stmt.where(LineCrossingRecord.camera == camera)
+
+    occ_rows = session.scalars(occ_stmt).all()
+    dwell_rows = session.scalars(dwell_stmt).all()
+    cross_rows = session.scalars(cross_stmt).all()
+
+    occ_data = []
+    for r in occ_rows:
+        item = {
+            "timestamp": r.timestamp.isoformat(),
+            "time_s": r.time_s,
+            "customers": r.customers,
+            "staff": r.staff,
+        }
+        if r.queue is not None:
+            item["queue"] = r.queue
+        if r.entries is not None:
+            item["entries"] = r.entries
+        if r.exits is not None:
+            item["exits"] = r.exits
+        occ_data.append(item)
+
+    dwell_data = [
+        {
+            "zone": r.zone,
+            "track_id": r.track_id,
+            "entered_at": r.entered_at.isoformat(),
+            "exited_at": r.exited_at.isoformat(),
+            "enter_time_s": r.enter_time_s,
+            "exit_time_s": r.exit_time_s,
+            "duration_s": r.duration_s,
+        }
+        for r in dwell_rows
+    ]
+
+    cross_data = [
+        {
+            "timestamp": r.timestamp.isoformat(),
+            "frame_index": r.frame_index,
+            "track_id": r.track_id,
+            "direction": r.direction,
+            "time_s": r.time_s,
+        }
+        for r in cross_rows
+    ]
+
+    return pd.DataFrame(occ_data), pd.DataFrame(dwell_data), pd.DataFrame(cross_data)
+
+
+def create_app(database_url: str | None = None) -> FastAPI:
+    engine = create_db_engine(database_url)
+    init_db(engine)
+    SessionLocal = make_session_factory(engine)
+
+    def get_db():
+        with SessionLocal() as session:
+            yield session
+
+    fastapi_app = FastAPI(title="Remas CCTV Analytics API", version="0.6.0")
+
+    @fastapi_app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    @fastapi_app.get("/api/cameras")
+    def list_cameras(db: Session = Depends(get_db)):
+        stmt = select(OccupancyRecord.camera).distinct().order_by(OccupancyRecord.camera)
+        return {"cameras": list(db.scalars(stmt).all())}
+
+    @fastapi_app.get("/api/live")
+    def live_snapshot(camera: str | None = Query(default=None), db: Session = Depends(get_db)):
+        stmt = select(OccupancyRecord).order_by(desc(OccupancyRecord.timestamp)).limit(1)
+        if camera:
+            stmt = stmt.where(OccupancyRecord.camera == camera)
+        row = db.scalars(stmt).first()
+        if row is None:
+            return {"camera": camera, "has_data": False}
+        return {
+            "has_data": True,
+            "camera": row.camera,
+            "timestamp": row.timestamp.isoformat(),
+            "customers": row.customers,
+            "staff": row.staff,
+            "queue": row.queue,
+            "entries": row.entries,
+            "exits": row.exits,
+        }
+
+    @fastapi_app.get("/api/summary/daily")
+    def daily_summary(
+        camera: str | None = Query(default=None),
+        window: str = Query(default="24h"),
+        tz: str = Query(default=DEFAULT_TZ),
+        db: Session = Depends(get_db),
+    ):
+        occ_df, dwell_df, cross_df = _load_frames(db, camera)
+        if occ_df.empty:
+            return {"window": window, "tz": tz, "rows": []}
+        result = build_report(occ_df, dwell_df, cross_df, window=window, tz=tz)
+        return {
+            "window": window,
+            "tz": tz,
+            "rows": result.summary.to_dict(orient="records"),
+        }
+
+    @fastapi_app.get("/api/hourly")
+    def hourly_breakdown(
+        camera: str | None = Query(default=None),
+        tz: str = Query(default=DEFAULT_TZ),
+        db: Session = Depends(get_db),
+    ):
+        occ_df, dwell_df, cross_df = _load_frames(db, camera)
+        if occ_df.empty:
+            return {"tz": tz, "rows": []}
+        result = build_report(occ_df, dwell_df, cross_df, window="24h", tz=tz)
+        return {"tz": tz, "rows": result.hourly.to_dict(orient="records")}
+
+    @fastapi_app.get("/api/dwell")
+    def dwell_stats(
+        camera: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+        db: Session = Depends(get_db),
+    ):
+        stmt = select(DwellVisitRecord).order_by(desc(DwellVisitRecord.entered_at)).limit(limit)
+        if camera:
+            stmt = stmt.where(DwellVisitRecord.camera == camera)
+        rows = db.scalars(stmt).all()
+        durations = [r.duration_s for r in rows]
+        return {
+            "count": len(rows),
+            "avg_duration_s": round(sum(durations) / len(durations), 2) if durations else 0.0,
+            "max_duration_s": round(max(durations), 2) if durations else 0.0,
+            "visits": [
+                {
+                    "camera": r.camera,
+                    "zone": r.zone,
+                    "track_id": r.track_id,
+                    "entered_at": r.entered_at.isoformat(),
+                    "exited_at": r.exited_at.isoformat(),
+                    "duration_s": r.duration_s,
+                }
+                for r in rows
+            ],
+        }
+
+    @fastapi_app.get("/", response_class=HTMLResponse)
+    def dashboard():
+        return DASHBOARD_HTML
+
+    return fastapi_app
+
+
+DASHBOARD_HTML = """<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Remas CCTV Analytics — لوحة التحكم</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155;
+      --text: #f1f5f9; --muted: #94a3b8;
+      --accent: #38bdf8; --green: #22c55e; --amber: #f59e0b; --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: "Segoe UI", Tahoma, sans-serif;
+      background: var(--bg); color: var(--text); padding: 24px;
+    }
+    .header {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+      justify-content: space-between; margin-bottom: 24px;
+    }
+    h1 { margin: 0; font-size: 22px; }
+    .controls { display: flex; gap: 10px; align-items: center; }
+    select, button {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 8px; font-size: 14px; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    .kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 14px; margin-bottom: 24px;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 18px;
+    }
+    .kpi-label { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+    .kpi-value { font-size: 28px; font-weight: 700; }
+    .kpi-sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+    .section-title { margin: 0 0 14px; font-size: 16px; color: var(--accent); }
+    .bars { display: flex; align-items: flex-end; gap: 10px; height: 180px; padding-top: 12px; }
+    .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 36px; }
+    .bar-val { font-size: 12px; color: var(--text); }
+    .bar {
+      width: 100%; max-width: 56px; border-radius: 6px 6px 0 0;
+      background: linear-gradient(180deg, var(--accent), #0284c7); min-height: 4px;
+    }
+    .bar-lbl { font-size: 11px; color: var(--muted); direction: ltr; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 8px; text-align: right; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .empty { color: var(--muted); text-align: center; padding: 28px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr; gap: 16px; }
+    @media (min-width: 960px) { .grid-2 { grid-template-columns: 1fr 1fr; } }
+    .status { font-size: 12px; color: var(--green); }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>لوحة تحليل الكاميرات — Remas CCTV</h1>
+      <div id="status" class="status">جارٍ التحميل...</div>
+    </div>
+    <div class="controls">
+      <select id="cameraSelect"><option value="">كل الكاميرات</option></select>
+      <select id="windowSelect">
+        <option value="24h">يومي (24 ساعة)</option>
+        <option value="12h">شيفت (12 ساعة)</option>
+      </select>
+      <button id="refreshBtn">تحديث الآن</button>
+    </div>
+  </div>
+
+  <div class="kpis">
+    <div class="card">
+      <div class="kpi-label">الزبائن الآن</div>
+      <div id="kpiLiveCust" class="kpi-value" style="color:var(--green)">-</div>
+      <div id="kpiLiveTime" class="kpi-sub">-</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">أعلى ذروة (Peak)</div>
+      <div id="kpiPeakCust" class="kpi-value" style="color:var(--amber)">-</div>
+      <div id="kpiPeakHour" class="kpi-sub">-</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">الموظفين الآن</div>
+      <div id="kpiLiveStaff" class="kpi-value" style="color:var(--accent)">-</div>
+      <div id="kpiAvgStaff" class="kpi-sub">-</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">متوسط مدة البقاء</div>
+      <div id="kpiDwellAvg" class="kpi-value" style="color:var(--purple)">-</div>
+      <div id="kpiDwellMax" class="kpi-sub">-</div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <h2 class="section-title">ساعات الذروة (متوسط الزبائن)</h2>
+      <div id="hourlyChart" class="bars"><div class="empty">لا توجد بيانات بعد</div></div>
+    </div>
+    <div class="card">
+      <h2 class="section-title">ملخص الفترات</h2>
+      <div id="summaryTable"><div class="empty">لا توجد بيانات بعد</div></div>
+    </div>
+  </div>
+
+  <script>
+    const camSel = document.getElementById('cameraSelect');
+    const winSel = document.getElementById('windowSelect');
+    const statusEl = document.getElementById('status');
+
+    async function fetchJson(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    }
+
+    async function loadCameras() {
+      const data = await fetchJson('/api/cameras');
+      const current = camSel.value;
+      camSel.innerHTML = '<option value="">كل الكاميرات</option>';
+      for (const cam of data.cameras) {
+        const opt = document.createElement('option');
+        opt.value = cam; opt.textContent = cam;
+        camSel.appendChild(opt);
+      }
+      if (data.cameras.includes(current)) camSel.value = current;
+    }
+
+    function renderBars(rows) {
+      const el = document.getElementById('hourlyChart');
+      if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد بيانات بعد</div>'; return; }
+      const maxVal = Math.max(...rows.map(r => r.customers_avg || 0), 1);
+      el.innerHTML = rows.map(r => {
+        const val = r.customers_avg ?? 0;
+        const pct = Math.max(4, Math.round((val / maxVal) * 140));
+        const hour = (r.hour || '').slice(11, 16) || r.hour;
+        return `<div class="bar-col">
+          <div class="bar-val">${val}</div>
+          <div class="bar" style="height:${pct}px" title="الذروة: ${r.customers_peak ?? '-'}"></div>
+          <div class="bar-lbl">${hour}</div>
+        </div>`;
+      }).join('');
+    }
+
+    function renderSummary(rows) {
+      const el = document.getElementById('summaryTable');
+      if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد بيانات بعد</div>'; return; }
+      const trs = rows.map(r => `<tr>
+        <td style="direction:ltr">${(r.window_start || '').slice(0, 16).replace('T', ' ')}</td>
+        <td>${r.customers_avg ?? '-'}</td>
+        <td>${r.customers_peak ?? '-'}</td>
+        <td style="direction:ltr">${r.peak_hour ?? '-'}</td>
+        <td>${r.staff_avg ?? '-'}</td>
+        <td>${r.dwell_avg_s != null ? r.dwell_avg_s + 's' : '-'}</td>
+        <td>${r.entries ?? '-'}</td>
+      </tr>`).join('');
+      el.innerHTML = `<table>
+        <thead><tr>
+          <th>الفترة</th><th>متوسط الزبائن</th><th>الذروة</th>
+          <th>ساعة الذروة</th><th>متوسط الموظفين</th><th>متوسط البقاء</th><th>الداخلين</th>
+        </tr></thead>
+        <tbody>${trs}</tbody>
+      </table>`;
+    }
+
+    async function refresh() {
+      try {
+        const cam = camSel.value ? `camera=${encodeURIComponent(camSel.value)}` : '';
+        const q = cam ? `?${cam}` : '';
+        const qs = `?window=${winSel.value}${cam ? '&' + cam : ''}`;
+        const [live, summary, hourly] = await Promise.all([
+          fetchJson('/api/live' + q),
+          fetchJson('/api/summary/daily' + qs),
+          fetchJson('/api/hourly' + q),
+        ]);
+
+        if (live.has_data) {
+          document.getElementById('kpiLiveCust').textContent = live.customers;
+          document.getElementById('kpiLiveStaff').textContent = live.staff;
+          document.getElementById('kpiLiveTime').textContent = (live.timestamp || '').slice(0, 19).replace('T', ' ');
+        }
+        const latest = summary.rows[summary.rows.length - 1];
+        if (latest) {
+          document.getElementById('kpiPeakCust').textContent = latest.customers_peak ?? '-';
+          document.getElementById('kpiPeakHour').textContent = latest.peak_hour ? `ساعة الذروة: ${latest.peak_hour}` : '-';
+          document.getElementById('kpiAvgStaff').textContent = latest.staff_avg != null ? `المتوسط: ${latest.staff_avg}` : '-';
+          document.getElementById('kpiDwellAvg').textContent = latest.dwell_avg_s != null ? `${latest.dwell_avg_s}s` : '-';
+          document.getElementById('kpiDwellMax').textContent = latest.dwell_max_s != null ? `الأطول: ${latest.dwell_max_s}s` : '-';
+        }
+        renderBars(hourly.rows);
+        renderSummary(summary.rows);
+        statusEl.textContent = 'آخر تحديث: ' + new Date().toLocaleTimeString('ar-EG');
+      } catch (err) {
+        statusEl.textContent = 'خطأ في التحديث: ' + err.message;
+      }
+    }
+
+    camSel.addEventListener('change', refresh);
+    winSel.addEventListener('change', refresh);
+    document.getElementById('refreshBtn').addEventListener('click', async () => { await loadCameras(); await refresh(); });
+    loadCameras().then(refresh);
+    setInterval(refresh, 15000);
+  </script>
+</body>
+</html>
+"""
+
+app = create_app()

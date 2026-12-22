@@ -227,6 +227,7 @@ def test_pipeline_records_dwell_and_queue_zone_csv(tmp_path):
         StandingInZoneTracker(),
         occupancy_csv_path=occupancy_csv,
         dwell_csv_path=dwell_csv,
+        min_dwell_s=1.0,
     )
 
     assert summary.peak_counts["customers"] == 1

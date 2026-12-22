@@ -30,7 +30,7 @@ class DwellTracker:
         self,
         *,
         exit_grace_s: float = 5.0,
-        min_dwell_s: float = 1.0,
+        min_dwell_s: float = 5.0,
     ) -> None:
         self._exit_grace_s = max(0.0, exit_grace_s)
         self._min_dwell_s = max(0.0, min_dwell_s)

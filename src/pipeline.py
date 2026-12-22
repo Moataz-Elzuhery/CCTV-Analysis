@@ -81,6 +81,7 @@ def run_pipeline(
     stop_event: threading.Event | None = None,
     keep_history: bool = True,
     append_csv: bool = False,
+    min_dwell_s: float = 5.0,
 ) -> RunSummary:
     summary = RunSummary()
 
@@ -133,7 +134,7 @@ def run_pipeline(
                     staff_zones=staff_zones_px,
                 )
             counter = ZoneCounter(zones_px, track_unique_ids=keep_history)
-            dwell_tracker = DwellTracker()
+            dwell_tracker = DwellTracker(min_dwell_s=min_dwell_s)
 
             min_interval_s = (
                 (1.0 / settings.process_fps)
@@ -261,7 +262,7 @@ def run_pipeline(
                                 counter.current_counts,
                                 counter.peak_counts,
                                 staff_count=len(staff),
-                                total_customers=dwell_tracker.zone_total("customers"),
+                                total_customers=None,
                                 entries=line_counter.entries if line_counter is not None else None,
                                 exits=line_counter.exits if line_counter is not None else None,
                             )

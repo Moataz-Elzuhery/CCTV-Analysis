@@ -1,0 +1,6 @@
+# Optional Phase-6 backend dependencies (FastAPI + SQLAlchemy + Arabic RTL dashboard).
+# On the production server with PostgreSQL, also install: pip install psycopg[binary]
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+sqlalchemy==2.1.10
+httpx==0.29.0
