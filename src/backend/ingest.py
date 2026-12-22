@@ -1,16 +1,25 @@
-"""Idempotent CSV -> PostgreSQL/SQLite loader.
+"""Idempotent, incremental CSV -> PostgreSQL/SQLite loader.
 
-Safely re-runnable: duplicate rows (same unique key) are skipped without error,
-so the CV pipeline stays decoupled from DB availability and restarts never
-double-insert data.
+Tracks each CSV file's byte offset + inode/size in a small JSON state file so
+repeated runs (or `--watch` mode) parse ONLY newly appended lines instead of
+re-reading the entire file every time.
 
 Usage:
+    # One-shot load:
     python -m src.backend.ingest --camera cam04 --occupancy data/output/tracked_video.occupancy.csv
+
+    # Continuous background sync (every 5 seconds):
+    python -m src.backend.ingest --camera cam04 --occupancy data/output/cam04.occupancy.csv --watch --interval 5
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
+import json
+import logging
+import signal
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +38,8 @@ from src.backend.db import (
     make_session_factory,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class IngestStats:
@@ -45,7 +56,79 @@ def _to_utc_dt(value: object) -> datetime:
     return ts.tz_convert("UTC").to_pydatetime()
 
 
+def _load_offsets(state_path: Path | None) -> dict[str, dict[str, int]]:
+    if state_path is None or not state_path.is_file():
+        return {}
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_offsets(state_path: Path | None, offsets: dict[str, dict[str, int]]) -> None:
+    if state_path is None:
+        return
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_suffix(state_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(offsets, indent=2), encoding="utf-8")
+    tmp.replace(state_path)
+
+
+def _read_new_csv_rows(
+    csv_path: Path,
+    offsets: dict[str, dict[str, int]],
+) -> tuple[list[dict[str, str]], int, int]:
+    """Read only complete newly appended CSV rows since the last saved byte offset.
+
+    Returns `(rows, new_offset, file_size)`. If the file was replaced or truncated,
+    automatically resets to offset 0 and re-reads from the header.
+    """
+    if not csv_path.is_file():
+        return [], 0, 0
+
+    key = str(csv_path.resolve())
+    file_size = csv_path.stat().st_size
+    prev = offsets.get(key, {})
+    prev_offset = int(prev.get("offset", 0))
+    if prev_offset > file_size:
+        prev_offset = 0  # file was truncated/overwritten -> start over
+
+    if prev_offset == file_size and file_size > 0:
+        return [], prev_offset, file_size
+
+    with csv_path.open("r", newline="", encoding="utf-8") as fh:
+        header_line = fh.readline()
+        if not header_line:
+            return [], 0, file_size
+        header = next(csv.reader([header_line]), [])
+        header_end = fh.tell()
+
+        start_pos = max(prev_offset, header_end)
+        fh.seek(start_pos)
+        new_rows: list[dict[str, str]] = []
+        last_complete_pos = start_pos
+
+        while True:
+            raw_line = fh.readline()
+            if not raw_line:
+                break
+            # Ignore a partial trailing line being flushed concurrently
+            if not raw_line.endswith("\n"):
+                break
+            last_complete_pos = fh.tell()
+            values = next(csv.reader([raw_line]), [])
+            if not values:
+                continue
+            row = {col: (values[i] if i < len(values) else "") for i, col in enumerate(header)}
+            new_rows.append(row)
+
+    return new_rows, last_complete_pos, file_size
+
+
 def _insert_ignore_duplicates(session: Session, records: list[object]) -> int:
+    if not records:
+        return 0
     inserted = 0
     for rec in records:
         try:
@@ -59,96 +142,134 @@ def _insert_ignore_duplicates(session: Session, records: list[object]) -> int:
     return inserted
 
 
-def ingest_occupancy_csv(session: Session, camera: str, csv_path: Path) -> int:
-    if not csv_path.is_file():
-        return 0
-    df = pd.read_csv(csv_path)
-    if df.empty or "timestamp" not in df.columns:
+def _opt_int(value: str | None) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(float(value))
+
+
+def ingest_occupancy_csv(
+    session: Session,
+    camera: str,
+    csv_path: Path,
+    *,
+    offsets: dict[str, dict[str, int]] | None = None,
+) -> int:
+    state = offsets if offsets is not None else {}
+    rows, new_offset, file_size = _read_new_csv_rows(csv_path, state)
+    if not rows:
+        if csv_path.is_file():
+            state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
         return 0
     records = [
         OccupancyRecord(
             camera=camera,
-            timestamp=_to_utc_dt(row["timestamp"]),
-            time_s=float(row.get("time_s", 0.0)),
-            customers=int(row.get("customers", 0)),
-            staff=int(row.get("staff", 0)),
-            queue=int(row["queue"]) if ("queue" in df.columns and pd.notna(row["queue"])) else None,
-            entries=(
-                int(row["entries"])
-                if ("entries" in df.columns and pd.notna(row["entries"]))
-                else None
-            ),
-            exits=(
-                int(row["exits"])
-                if ("exits" in df.columns and pd.notna(row["exits"]))
-                else None
-            ),
+            timestamp=_to_utc_dt(r["timestamp"]),
+            time_s=float(r.get("time_s") or 0.0),
+            customers=int(float(r.get("customers") or 0)),
+            staff=int(float(r.get("staff") or 0)),
+            queue=_opt_int(r.get("queue")),
+            entries=_opt_int(r.get("entries")),
+            exits=_opt_int(r.get("exits")),
         )
-        for _, row in df.iterrows()
+        for r in rows
+        if r.get("timestamp")
     ]
-    return _insert_ignore_duplicates(session, records)
+    inserted = _insert_ignore_duplicates(session, records)
+    state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
+    return inserted
 
 
-def ingest_events_csv(session: Session, camera: str, csv_path: Path) -> int:
-    if not csv_path.is_file():
-        return 0
-    df = pd.read_csv(csv_path)
-    if df.empty or "timestamp" not in df.columns:
+def ingest_events_csv(
+    session: Session,
+    camera: str,
+    csv_path: Path,
+    *,
+    offsets: dict[str, dict[str, int]] | None = None,
+) -> int:
+    state = offsets if offsets is not None else {}
+    rows, new_offset, file_size = _read_new_csv_rows(csv_path, state)
+    if not rows:
+        if csv_path.is_file():
+            state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
         return 0
     records = [
         ZoneEventRecord(
             camera=camera,
-            timestamp=_to_utc_dt(row["timestamp"]),
-            frame_index=int(row.get("frame_index", 0)),
-            zone=str(row["zone"]),
-            count=int(row["count"]),
-            time_s=float(row.get("time_s", 0.0)),
+            timestamp=_to_utc_dt(r["timestamp"]),
+            frame_index=int(float(r.get("frame_index") or 0)),
+            zone=str(r["zone"]),
+            count=int(float(r["count"])),
+            time_s=float(r.get("time_s") or 0.0),
         )
-        for _, row in df.iterrows()
+        for r in rows
+        if r.get("timestamp") and r.get("zone")
     ]
-    return _insert_ignore_duplicates(session, records)
+    inserted = _insert_ignore_duplicates(session, records)
+    state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
+    return inserted
 
 
-def ingest_dwell_csv(session: Session, camera: str, csv_path: Path) -> int:
-    if not csv_path.is_file():
-        return 0
-    df = pd.read_csv(csv_path)
-    if df.empty or "entered_at" not in df.columns:
+def ingest_dwell_csv(
+    session: Session,
+    camera: str,
+    csv_path: Path,
+    *,
+    offsets: dict[str, dict[str, int]] | None = None,
+) -> int:
+    state = offsets if offsets is not None else {}
+    rows, new_offset, file_size = _read_new_csv_rows(csv_path, state)
+    if not rows:
+        if csv_path.is_file():
+            state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
         return 0
     records = [
         DwellVisitRecord(
             camera=camera,
-            zone=str(row["zone"]),
-            track_id=int(row["track_id"]),
-            entered_at=_to_utc_dt(row["entered_at"]),
-            exited_at=_to_utc_dt(row["exited_at"]),
-            enter_time_s=float(row.get("enter_time_s", 0.0)),
-            exit_time_s=float(row.get("exit_time_s", 0.0)),
-            duration_s=float(row.get("duration_s", 0.0)),
+            zone=str(r["zone"]),
+            track_id=int(float(r["track_id"])),
+            entered_at=_to_utc_dt(r["entered_at"]),
+            exited_at=_to_utc_dt(r["exited_at"]),
+            enter_time_s=float(r.get("enter_time_s") or 0.0),
+            exit_time_s=float(r.get("exit_time_s") or 0.0),
+            duration_s=float(r.get("duration_s") or 0.0),
         )
-        for _, row in df.iterrows()
+        for r in rows
+        if r.get("entered_at") and r.get("exited_at")
     ]
-    return _insert_ignore_duplicates(session, records)
+    inserted = _insert_ignore_duplicates(session, records)
+    state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
+    return inserted
 
 
-def ingest_crossings_csv(session: Session, camera: str, csv_path: Path) -> int:
-    if not csv_path.is_file():
-        return 0
-    df = pd.read_csv(csv_path)
-    if df.empty or "timestamp" not in df.columns:
+def ingest_crossings_csv(
+    session: Session,
+    camera: str,
+    csv_path: Path,
+    *,
+    offsets: dict[str, dict[str, int]] | None = None,
+) -> int:
+    state = offsets if offsets is not None else {}
+    rows, new_offset, file_size = _read_new_csv_rows(csv_path, state)
+    if not rows:
+        if csv_path.is_file():
+            state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
         return 0
     records = [
         LineCrossingRecord(
             camera=camera,
-            timestamp=_to_utc_dt(row["timestamp"]),
-            frame_index=int(row.get("frame_index", 0)),
-            track_id=int(row["track_id"]),
-            direction=str(row["direction"]),
-            time_s=float(row.get("time_s", 0.0)),
+            timestamp=_to_utc_dt(r["timestamp"]),
+            frame_index=int(float(r.get("frame_index") or 0)),
+            track_id=int(float(r["track_id"])),
+            direction=str(r["direction"]),
+            time_s=float(r.get("time_s") or 0.0),
         )
-        for _, row in df.iterrows()
+        for r in rows
+        if r.get("timestamp") and r.get("direction")
     ]
-    return _insert_ignore_duplicates(session, records)
+    inserted = _insert_ignore_duplicates(session, records)
+    state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
+    return inserted
 
 
 def ingest_csv_bundle(
@@ -159,8 +280,9 @@ def ingest_csv_bundle(
     events_csv: Path | None = None,
     dwell_csv: Path | None = None,
     crossings_csv: Path | None = None,
+    state_path: Path | None = None,
 ) -> IngestStats:
-    """Ingest an occupancy CSV and any sibling `.events.csv`, `.dwell.csv`, `.crossings.csv`."""
+    """Ingest an occupancy CSV and sibling `.events.csv`, `.dwell.csv`, `.crossings.csv`."""
     base_name = occupancy_csv.name
     if events_csv is None:
         candidate = occupancy_csv.with_name(base_name.replace(".occupancy.csv", ".events.csv"))
@@ -172,12 +294,21 @@ def ingest_csv_bundle(
         candidate = occupancy_csv.with_name(base_name.replace(".occupancy.csv", ".crossings.csv"))
         crossings_csv = candidate if candidate != occupancy_csv else None
 
-    return IngestStats(
-        occupancy=ingest_occupancy_csv(session, camera, occupancy_csv),
-        events=ingest_events_csv(session, camera, events_csv) if events_csv else 0,
-        dwell=ingest_dwell_csv(session, camera, dwell_csv) if dwell_csv else 0,
-        crossings=ingest_crossings_csv(session, camera, crossings_csv) if crossings_csv else 0,
+    offsets = _load_offsets(state_path)
+    stats = IngestStats(
+        occupancy=ingest_occupancy_csv(session, camera, occupancy_csv, offsets=offsets),
+        events=(
+            ingest_events_csv(session, camera, events_csv, offsets=offsets) if events_csv else 0
+        ),
+        dwell=ingest_dwell_csv(session, camera, dwell_csv, offsets=offsets) if dwell_csv else 0,
+        crossings=(
+            ingest_crossings_csv(session, camera, crossings_csv, offsets=offsets)
+            if crossings_csv
+            else 0
+        ),
     )
+    _save_offsets(state_path, offsets)
+    return stats
 
 
 def main() -> None:
@@ -188,24 +319,56 @@ def main() -> None:
     parser.add_argument("--dwell", type=Path, default=None)
     parser.add_argument("--crossings", type=Path, default=None)
     parser.add_argument("--database-url", default=None, help="override DATABASE_URL")
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help="JSON file tracking byte offsets (default: <occupancy>.ingest_state.json)",
+    )
+    parser.add_argument(
+        "--watch", action="store_true", help="keep running and ingest newly appended rows continuously"
+    )
+    parser.add_argument(
+        "--interval", type=float, default=5.0, help="poll interval in seconds for --watch (default: 5)"
+    )
     args = parser.parse_args()
+
+    state_path = args.state_file or args.occupancy.with_name(
+        f".{args.occupancy.stem}.ingest_state.json"
+    )
 
     engine = create_db_engine(args.database_url)
     init_db(engine)
     SessionLocal = make_session_factory(engine)
-    with SessionLocal() as session:
-        stats = ingest_csv_bundle(
-            session,
-            args.camera,
-            args.occupancy,
-            events_csv=args.events,
-            dwell_csv=args.dwell,
-            crossings_csv=args.crossings,
-        )
-    print(
-        f"Ingested ({args.camera}) -> occupancy={stats.occupancy} | "
-        f"events={stats.events} | dwell={stats.dwell} | crossings={stats.crossings}"
-    )
+
+    stop_event = threading.Event()
+    if args.watch:
+        def _stop(_sig, _frame):
+            stop_event.set()
+        signal.signal(signal.SIGINT, _stop)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _stop)
+
+    while True:
+        with SessionLocal() as session:
+            stats = ingest_csv_bundle(
+                session,
+                args.camera,
+                args.occupancy,
+                events_csv=args.events,
+                dwell_csv=args.dwell,
+                crossings_csv=args.crossings,
+                state_path=state_path,
+            )
+        total_new = stats.occupancy + stats.events + stats.dwell + stats.crossings
+        if total_new > 0 or not args.watch:
+            print(
+                f"Ingested ({args.camera}) -> occupancy={stats.occupancy} | "
+                f"events={stats.events} | dwell={stats.dwell} | crossings={stats.crossings}",
+                flush=True,
+            )
+        if not args.watch or stop_event.wait(max(0.5, args.interval)):
+            break
 
 
 if __name__ == "__main__":

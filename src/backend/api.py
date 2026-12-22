@@ -6,9 +6,15 @@ Run locally (SQLite by default, or set DATABASE_URL for PostgreSQL):
 
 from __future__ import annotations
 
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
 import pandas as pd
-from fastapi import Depends, FastAPI, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
@@ -23,9 +29,18 @@ from src.backend.db import (
 from tools.report import DEFAULT_TZ, build_report
 
 
+def _to_local_iso(dt: datetime, tz_name: str = DEFAULT_TZ) -> str:
+    """Convert a DB datetime (which SQLite returns naive-UTC) into local ISO-8601."""
+    utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return utc_dt.astimezone(ZoneInfo(tz_name)).isoformat()
+
+
 def _load_frames(
     session: Session,
     camera: str | None = None,
+    *,
+    days: int | None = 7,
+    tz: str = DEFAULT_TZ,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     occ_stmt = select(OccupancyRecord).order_by(OccupancyRecord.timestamp)
     dwell_stmt = select(DwellVisitRecord).order_by(DwellVisitRecord.entered_at)
@@ -34,6 +49,11 @@ def _load_frames(
         occ_stmt = occ_stmt.where(OccupancyRecord.camera == camera)
         dwell_stmt = dwell_stmt.where(DwellVisitRecord.camera == camera)
         cross_stmt = cross_stmt.where(LineCrossingRecord.camera == camera)
+    if days is not None and days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        occ_stmt = occ_stmt.where(OccupancyRecord.timestamp >= cutoff)
+        dwell_stmt = dwell_stmt.where(DwellVisitRecord.entered_at >= cutoff)
+        cross_stmt = cross_stmt.where(LineCrossingRecord.timestamp >= cutoff)
 
     occ_rows = session.scalars(occ_stmt).all()
     dwell_rows = session.scalars(dwell_stmt).all()
@@ -42,7 +62,7 @@ def _load_frames(
     occ_data = []
     for r in occ_rows:
         item = {
-            "timestamp": r.timestamp.isoformat(),
+            "timestamp": _to_local_iso(r.timestamp, tz),
             "time_s": r.time_s,
             "customers": r.customers,
             "staff": r.staff,
@@ -59,8 +79,8 @@ def _load_frames(
         {
             "zone": r.zone,
             "track_id": r.track_id,
-            "entered_at": r.entered_at.isoformat(),
-            "exited_at": r.exited_at.isoformat(),
+            "entered_at": _to_local_iso(r.entered_at, tz),
+            "exited_at": _to_local_iso(r.exited_at, tz),
             "enter_time_s": r.enter_time_s,
             "exit_time_s": r.exit_time_s,
             "duration_s": r.duration_s,
@@ -70,7 +90,7 @@ def _load_frames(
 
     cross_data = [
         {
-            "timestamp": r.timestamp.isoformat(),
+            "timestamp": _to_local_iso(r.timestamp, tz),
             "frame_index": r.frame_index,
             "track_id": r.track_id,
             "direction": r.direction,
@@ -82,28 +102,67 @@ def _load_frames(
     return pd.DataFrame(occ_data), pd.DataFrame(dwell_data), pd.DataFrame(cross_data)
 
 
-def create_app(database_url: str | None = None) -> FastAPI:
+def create_app(
+    database_url: str | None = None,
+    *,
+    dashboard_user: str | None = None,
+    dashboard_password: str | None = None,
+) -> FastAPI:
     engine = create_db_engine(database_url)
     init_db(engine)
     SessionLocal = make_session_factory(engine)
+
+    auth_user = (
+        dashboard_user
+        if dashboard_user is not None
+        else os.environ.get("DASHBOARD_USER", "admin")
+    )
+    auth_password = (
+        dashboard_password
+        if dashboard_password is not None
+        else os.environ.get("DASHBOARD_PASSWORD", "")
+    )
+    security = HTTPBasic(auto_error=False)
+
+    def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -> None:
+        if not auth_password:
+            return
+        if credentials is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required",
+                headers={"WWW-Authenticate": "Basic"},
+            )
+        user_ok = secrets.compare_digest(credentials.username.encode(), auth_user.encode())
+        pass_ok = secrets.compare_digest(credentials.password.encode(), auth_password.encode())
+        if not (user_ok and pass_ok):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid credentials",
+                headers={"WWW-Authenticate": "Basic"},
+            )
 
     def get_db():
         with SessionLocal() as session:
             yield session
 
-    fastapi_app = FastAPI(title="Remas CCTV Analytics API", version="0.6.0")
+    fastapi_app = FastAPI(title="Remas CCTV Analytics API", version="0.6.1")
 
     @fastapi_app.get("/health")
     def health():
         return {"status": "ok"}
 
-    @fastapi_app.get("/api/cameras")
+    @fastapi_app.get("/api/cameras", dependencies=[Depends(require_auth)])
     def list_cameras(db: Session = Depends(get_db)):
         stmt = select(OccupancyRecord.camera).distinct().order_by(OccupancyRecord.camera)
         return {"cameras": list(db.scalars(stmt).all())}
 
-    @fastapi_app.get("/api/live")
-    def live_snapshot(camera: str | None = Query(default=None), db: Session = Depends(get_db)):
+    @fastapi_app.get("/api/live", dependencies=[Depends(require_auth)])
+    def live_snapshot(
+        camera: str | None = Query(default=None),
+        tz: str = Query(default=DEFAULT_TZ),
+        db: Session = Depends(get_db),
+    ):
         stmt = select(OccupancyRecord).order_by(desc(OccupancyRecord.timestamp)).limit(1)
         if camera:
             stmt = stmt.where(OccupancyRecord.camera == camera)
@@ -113,7 +172,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
         return {
             "has_data": True,
             "camera": row.camera,
-            "timestamp": row.timestamp.isoformat(),
+            "timestamp": _to_local_iso(row.timestamp, tz),
             "customers": row.customers,
             "staff": row.staff,
             "queue": row.queue,
@@ -121,39 +180,43 @@ def create_app(database_url: str | None = None) -> FastAPI:
             "exits": row.exits,
         }
 
-    @fastapi_app.get("/api/summary/daily")
+    @fastapi_app.get("/api/summary/daily", dependencies=[Depends(require_auth)])
     def daily_summary(
         camera: str | None = Query(default=None),
         window: str = Query(default="24h"),
+        days: int = Query(default=7, ge=1, le=365),
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
-        occ_df, dwell_df, cross_df = _load_frames(db, camera)
+        occ_df, dwell_df, cross_df = _load_frames(db, camera, days=days, tz=tz)
         if occ_df.empty:
-            return {"window": window, "tz": tz, "rows": []}
+            return {"window": window, "tz": tz, "days": days, "rows": []}
         result = build_report(occ_df, dwell_df, cross_df, window=window, tz=tz)
         return {
             "window": window,
             "tz": tz,
+            "days": days,
             "rows": result.summary.to_dict(orient="records"),
         }
 
-    @fastapi_app.get("/api/hourly")
+    @fastapi_app.get("/api/hourly", dependencies=[Depends(require_auth)])
     def hourly_breakdown(
         camera: str | None = Query(default=None),
+        days: int = Query(default=7, ge=1, le=365),
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
-        occ_df, dwell_df, cross_df = _load_frames(db, camera)
+        occ_df, dwell_df, cross_df = _load_frames(db, camera, days=days, tz=tz)
         if occ_df.empty:
-            return {"tz": tz, "rows": []}
+            return {"tz": tz, "days": days, "rows": []}
         result = build_report(occ_df, dwell_df, cross_df, window="24h", tz=tz)
-        return {"tz": tz, "rows": result.hourly.to_dict(orient="records")}
+        return {"tz": tz, "days": days, "rows": result.hourly.to_dict(orient="records")}
 
-    @fastapi_app.get("/api/dwell")
+    @fastapi_app.get("/api/dwell", dependencies=[Depends(require_auth)])
     def dwell_stats(
         camera: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=500),
+        tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
         stmt = select(DwellVisitRecord).order_by(desc(DwellVisitRecord.entered_at)).limit(limit)
@@ -170,15 +233,15 @@ def create_app(database_url: str | None = None) -> FastAPI:
                     "camera": r.camera,
                     "zone": r.zone,
                     "track_id": r.track_id,
-                    "entered_at": r.entered_at.isoformat(),
-                    "exited_at": r.exited_at.isoformat(),
+                    "entered_at": _to_local_iso(r.entered_at, tz),
+                    "exited_at": _to_local_iso(r.exited_at, tz),
                     "duration_s": r.duration_s,
                 }
                 for r in rows
             ],
         }
 
-    @fastapi_app.get("/", response_class=HTMLResponse)
+    @fastapi_app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth)])
     def dashboard():
         return DASHBOARD_HTML
 

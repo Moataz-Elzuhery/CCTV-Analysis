@@ -1,0 +1,58 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: remas
+      POSTGRES_USER: remas
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_env}
+      TZ: Africa/Cairo
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U remas -d remas"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://remas:${POSTGRES_PASSWORD:-change_me_in_env}@db:5432/remas
+      DASHBOARD_USER: ${DASHBOARD_USER:-admin}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?Set DASHBOARD_PASSWORD in .env}
+      TZ: Africa/Cairo
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+
+  ingest:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://remas:${POSTGRES_PASSWORD:-change_me_in_env}@db:5432/remas
+      TZ: Africa/Cairo
+    volumes:
+      - ./data:/app/data
+    command:
+      - python
+      - -m
+      - src.backend.ingest
+      - --camera
+      - cam04
+      - --occupancy
+      - /app/data/output/cam04.occupancy.csv
+      - --watch
+      - --interval
+      - "5"
+
+volumes:
+  pg_data:

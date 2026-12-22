@@ -171,10 +171,9 @@ def main() -> None:
         else ""
     )
     logger.info(
-        "Done: %d frames | %s | total_customers=%d | staff_peak=%d%s%s",
+        "Done: %d frames | %s | staff_peak=%d%s%s",
         summary.frames_processed,
         zone_stats,
-        summary.total_customers,
         summary.peak_staff,
         line_stats,
         dwell_stats,

@@ -76,8 +76,11 @@ def test_ingest_is_idempotent_and_api_returns_analytics(tmp_path):
     assert live["has_data"] is True
     assert live["customers"] == 9
     assert live["staff"] == 3
+    # SQLite stores naive UTC; API must convert back to Africa/Cairo (+02:00 in Dec)
+    assert live["timestamp"].startswith("2026-12-22T15:00:00")
+    assert live["timestamp"].endswith("+02:00")
 
-    summary = client.get("/api/summary/daily?camera=cam04&window=24h").json()
+    summary = client.get("/api/summary/daily?camera=cam04&window=24h&days=365").json()
     assert len(summary["rows"]) == 1
     row = summary["rows"][0]
     assert row["customers_peak"] == 9
@@ -85,14 +88,63 @@ def test_ingest_is_idempotent_and_api_returns_analytics(tmp_path):
     assert row["entries"] == 2
     assert row["exits"] == 1
     assert row["dwell_avg_s"] == 60.0
+    assert "total_customers" not in row
 
-    hourly = client.get("/api/hourly?camera=cam04").json()
+    hourly = client.get("/api/hourly?camera=cam04&days=365").json()
     assert len(hourly["rows"]) == 2
 
     dwell = client.get("/api/dwell?camera=cam04").json()
     assert dwell["count"] == 1
     assert dwell["avg_duration_s"] == 60.0
+    assert dwell["visits"][0]["entered_at"].endswith("+02:00")
 
     html = client.get("/")
     assert html.status_code == 200
     assert 'dir="rtl"' in html.text
+
+
+def test_incremental_ingest_reads_only_newly_appended_rows(tmp_path):
+    db_url = f"sqlite:///{(tmp_path / 'inc.db').as_posix()}"
+    state_file = tmp_path / "ingest_state.json"
+    occ_csv = tmp_path / "cam04.occupancy.csv"
+    occ_csv.write_text(
+        "timestamp,time_s,customers,staff\n"
+        "2026-12-22T10:00:00+02:00,0.0,2,1\n",
+        encoding="utf-8",
+    )
+
+    engine = create_db_engine(db_url)
+    init_db(engine)
+    SessionLocal = make_session_factory(engine)
+
+    with SessionLocal() as session:
+        s1 = ingest_csv_bundle(session, "cam04", occ_csv, state_path=state_file)
+        assert s1.occupancy == 1
+        assert state_file.is_file()
+
+        # No new lines -> 0 inserted
+        s2 = ingest_csv_bundle(session, "cam04", occ_csv, state_path=state_file)
+        assert s2.occupancy == 0
+
+        # Append 1 new line -> only that 1 row is read & inserted
+        with occ_csv.open("a", encoding="utf-8") as fh:
+            fh.write("2026-12-22T10:01:00+02:00,60.0,4,1\n")
+        s3 = ingest_csv_bundle(session, "cam04", occ_csv, state_path=state_file)
+        assert s3.occupancy == 1
+
+
+def test_dashboard_basic_auth_protects_routes_when_password_is_set(tmp_path):
+    db_url = f"sqlite:///{(tmp_path / 'auth.db').as_posix()}"
+    client = TestClient(create_app(db_url, dashboard_user="admin", dashboard_password="secret"))
+
+    # /health stays open for Docker/k8s probes
+    assert client.get("/health").status_code == 200
+
+    # Protected routes reject anonymous or wrong password
+    assert client.get("/").status_code == 401
+    assert client.get("/api/live").status_code == 401
+    assert client.get("/api/live", auth=("admin", "wrong")).status_code == 401
+
+    # Valid credentials succeed
+    assert client.get("/", auth=("admin", "secret")).status_code == 200
+    assert client.get("/api/live", auth=("admin", "secret")).status_code == 200
