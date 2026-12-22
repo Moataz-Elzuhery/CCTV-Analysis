@@ -295,3 +295,70 @@ def test_video_reader_stall_watchdog_restarts_hung_stream():
         assert int(frame[0, 0, 0]) == 7
         stop.set()
         release_hung.set()
+
+
+def test_streaming_csv_append_rejects_mismatched_header(tmp_path):
+    import pytest
+    from src.csv_sinks import StreamingOccupancyWriter
+
+    occ_csv = tmp_path / "occupancy.csv"
+    with StreamingOccupancyWriter(occ_csv, ["customers"], include_line_counts=False, append=True) as w:
+        w.write(0.0, {"customers": 1, "staff": 0})
+
+    # Reopening with new columns (queue or entries/exits) must raise instead of corrupting CSV
+    with pytest.raises(ValueError, match="header mismatch"):
+        with StreamingOccupancyWriter(occ_csv, ["customers", "queue"], append=True):
+            pass
+
+
+def test_video_reader_watchdog_does_not_fire_during_reconnect_backoff():
+    f1 = np.full((48, 64, 3), 9, dtype=np.uint8)
+    factory_calls = 0
+
+    class _DroppingThenRecovering(_FakeCapture):
+        def __init__(self, frames):
+            super().__init__(frames)
+
+    def factory(_source):
+        nonlocal factory_calls
+        factory_calls += 1
+        if factory_calls == 1:
+            return _DroppingThenRecovering([])  # immediately drops -> triggers backoff
+        return _DroppingThenRecovering([f1])
+
+    def slow_sleep(_seconds: float):
+        # Longer than stall_timeout_s=0.1: watchdog must NOT fire during reconnect sleep!
+        time.sleep(0.25)
+
+    stop = threading.Event()
+    with VideoReader(
+        "rtsp://user:pass@10.0.0.5:554/stream1",
+        reconnect=True,
+        reconnect_delay_s=0.05,
+        stall_timeout_s=0.1,
+        threaded=True,
+        stop_event=stop,
+        _capture_factory=factory,
+        _sleep=slow_sleep,
+    ) as reader:
+        gen = reader.frames_with_index()
+        _, frame = next(gen)
+        assert int(frame[0, 0, 0]) == 9
+        stop.set()
+
+    assert factory_calls == 2  # exactly 1 initial + 1 reconnect, NO competing watchdog open
+
+
+def test_resolve_output_stem_keeps_live_stream_separate_from_local_default(tmp_path):
+    from pathlib import Path
+    from src.main import _resolve_output_stem
+
+    default_out = tmp_path / "tracked_video.mp4"
+    # Local run keeps default
+    assert _resolve_output_stem(default_out, is_stream=False, camera_config=None, explicit_output=False) == default_out
+    # Live stream uses camera config stem or 'live' so local runs don't overwrite it
+    assert _resolve_output_stem(default_out, is_stream=True, camera_config=Path("configs/cameras/cam04.json"), explicit_output=False) == tmp_path / "cam04.mp4"
+    assert _resolve_output_stem(default_out, is_stream=True, camera_config=None, explicit_output=False) == tmp_path / "live.mp4"
+    # Explicit --output is always respected
+    custom = tmp_path / "custom.mp4"
+    assert _resolve_output_stem(custom, is_stream=True, camera_config=Path("configs/cameras/cam04.json"), explicit_output=True) == custom

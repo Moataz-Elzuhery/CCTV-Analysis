@@ -20,13 +20,21 @@ def now_iso() -> str:
 
 
 def _open_csv(path: Path, header: list[str], append: bool) -> tuple[TextIO, csv.writer]:
-    """Open a CSV in write or safe-append mode (writes header only when empty)."""
+    """Open a CSV in write or safe-append mode (validates existing header on append)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = "a" if append else "w"
-    needs_header = (not append) or (not path.exists()) or (path.stat().st_size == 0)
+    exists_nonempty = append and path.exists() and path.stat().st_size > 0
+    if exists_nonempty:
+        with path.open("r", newline="", encoding="utf-8") as check_fh:
+            existing_header = next(csv.reader(check_fh), [])
+        if existing_header != header:
+            raise ValueError(
+                f"CSV header mismatch in {path}: existing={existing_header} != expected={header}. "
+                "Use a new --output path or archive the old CSV before changing zones/line settings."
+            )
     fh = path.open(mode, newline="", encoding="utf-8")
     writer = csv.writer(fh)
-    if needs_header:
+    if not exists_nonempty:
         writer.writerow(header)
         fh.flush()
     return fh, writer

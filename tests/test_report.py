@@ -88,15 +88,19 @@ def test_build_report_rejects_invalid_window():
 
 
 def test_build_report_handles_mixed_dst_offsets():
+    # Egypt DST fallback on 2026-10-30 00:00 (from +03:00 to +02:00)
     occ = pd.DataFrame(
         [
             {"timestamp": "2026-10-29T23:30:00+03:00", "time_s": 0.0, "customers": 3, "staff": 2},
             {"timestamp": "2026-10-30T00:30:00+02:00", "time_s": 3600.0, "customers": 5, "staff": 2},
         ]
     )
-    result = build_report(occ, window="24h")
+    result = build_report(occ, window="24h", tz="Africa/Cairo")
     assert len(result.summary) >= 1
     assert result.summary["customers_peak"].max() == 5
+    # Verify hourly buckets use true Cairo local wall-clock hours (23:00 and 00:00, not shifted)
+    hours = [pd.Timestamp(h).hour for h in result.hourly["hour"]]
+    assert hours == [23, 0]
 
 
 def test_build_report_uses_crossings_csv_for_exact_entries_and_exits():

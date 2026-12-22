@@ -86,6 +86,7 @@ class VideoReader:
         self._latest_frame: tuple[int, np.ndarray] | None = None
         self._latest_seq = -1
         self._generation = 0
+        self._reconnecting = False
         self._last_frame_mono = time.monotonic()
         self._reader_done = False
         self._reader_thread: threading.Thread | None = None
@@ -150,8 +151,10 @@ class VideoReader:
                 return
 
             attempts += 1
-            if not self._reconnect_capture(delay, attempts):
+            reopened = self._reconnect_capture(delay, attempts)
+            if reopened is None:
                 return
+            self._capture = reopened
             delay = min(MAX_BACKOFF_SECONDS, delay * 2.0)
 
     def _start_reader_thread(self, generation: int, capture: cv2.VideoCapture) -> None:
@@ -180,6 +183,7 @@ class VideoReader:
                 ):
                     if (
                         self._reconnect
+                        and not self._reconnecting
                         and self._stall_timeout_s > 0
                         and (time.monotonic() - self._last_frame_mono) >= self._stall_timeout_s
                     ):
@@ -194,7 +198,6 @@ class VideoReader:
                     return
 
                 if stalled:
-                    old_cap = self._capture
                     self._generation += 1
                     new_gen = self._generation
                     self._latest_frame = None
@@ -209,17 +212,21 @@ class VideoReader:
                     continue
 
             if stalled:
+                # Never call release() on the old capture from this thread while the
+                # retired worker may still be blocked inside read(). The retired worker
+                # releases its own capture safely once read() returns or times out.
                 logger.warning(
-                    "Stream %s stalled for %.1fs; restarting capture...",
+                    "Stream %s stalled for %.1fs; retiring stuck reader and restarting...",
                     mask_credentials(self._source),
                     self._stall_timeout_s,
                 )
-                if old_cap is not None:
-                    old_cap.release()
                 new_cap = self._open_with_retry(self._source)
                 if new_cap is None:
                     return
                 with self._cond:
+                    if self._generation != new_gen or self._should_stop():
+                        new_cap.release()
+                        return
                     self._capture = new_cap
                     self._last_frame_mono = time.monotonic()
                     self._start_reader_thread(new_gen, new_cap)
@@ -255,28 +262,55 @@ class VideoReader:
                     return
 
                 attempts += 1
-                if not self._reconnect_capture(delay, attempts):
+                with self._cond:
+                    if self._generation != generation:
+                        return
+                    self._reconnecting = True
+                try:
+                    new_cap = self._reconnect_capture(delay, attempts, generation, current_cap)
+                finally:
+                    with self._cond:
+                        if self._generation == generation:
+                            self._reconnecting = False
+                            self._last_frame_mono = time.monotonic()
+                if new_cap is None:
                     return
-                current_cap = self._capture
+                current_cap = new_cap
+                with self._cond:
+                    if self._generation != generation:
+                        current_cap.release()
+                        current_cap = None
+                        return
+                    self._capture = current_cap
                 delay = min(MAX_BACKOFF_SECONDS, delay * 2.0)
         finally:
+            if current_cap is not None and generation != self._generation:
+                current_cap.release()
             with self._cond:
                 if self._generation == generation:
                     self._reader_done = True
                     self._cond.notify_all()
 
-    def _reconnect_capture(self, delay: float, attempts: int) -> bool:
+    def _reconnect_capture(
+        self,
+        delay: float,
+        attempts: int,
+        generation: int | None = None,
+        current_cap: cv2.VideoCapture | None = None,
+    ) -> cv2.VideoCapture | None:
         """Close current capture, wait `delay` seconds, and try reopening.
 
-        Returns False if we should stop trying (max attempts exceeded or stopped).
+        Returns the new capture (or keeps `current_cap` if reopen failed temporarily),
+        or None if we should stop trying (max attempts exceeded, stopped, or retired).
         """
+        cap = current_cap if current_cap is not None else self._capture
         if self._max_reconnect_attempts and attempts > self._max_reconnect_attempts:
             logger.error(
                 "Stream %s failed after %d reconnect attempts; stopping",
                 mask_credentials(self._source),
                 self._max_reconnect_attempts,
             )
-            return False
+            return None
 
         logger.warning(
             "Stream %s dropped; reconnecting in %.1fs (attempt %d)...",
@@ -284,17 +318,19 @@ class VideoReader:
             delay,
             attempts,
         )
-        self._capture.release()
+        if cap is not None:
+            cap.release()
         self._wait(delay)
-        if self._should_stop():
-            return False
+        if self._should_stop() or (generation is not None and self._generation != generation):
+            return None
 
         try:
-            self._capture = self._open(self._source)
+            reopened = self._open(self._source)
             logger.info("Reconnected to %s", mask_credentials(self._source))
+            return reopened
         except (FileNotFoundError, ValueError) as exc:
             logger.warning("Reconnect failed: %s", exc)
-        return True
+            return cap
 
     def _grab_frame(self) -> bool:
         grab = getattr(self._capture, "grab", None)

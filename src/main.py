@@ -64,6 +64,20 @@ def _install_signal_handlers(stop_event: threading.Event) -> None:
         signal.signal(signal.SIGTERM, _handle)
 
 
+def _resolve_output_stem(
+    output_path: Path,
+    *,
+    is_stream: bool,
+    camera_config: Path | None,
+    explicit_output: bool,
+) -> Path:
+    """Keep live-stream CSV history separate from default local test outputs."""
+    if explicit_output or not is_stream:
+        return output_path
+    stem = camera_config.stem if camera_config is not None else "live"
+    return output_path.parent / f"{stem}{output_path.suffix or '.mp4'}"
+
+
 def main() -> None:
     load_dotenv(PROJECT_ROOT / ".env")  # real environment variables still win
     defaults = Settings.from_env()
@@ -74,10 +88,17 @@ def main() -> None:
     save_video = False if (headless or args.no_video) else True
     is_stream = "://" in args.video
 
+    output_path = _resolve_output_stem(
+        args.output,
+        is_stream=is_stream,
+        camera_config=args.camera_config,
+        explicit_output=args.output != defaults.output_path,
+    )
+
     settings = replace(
         defaults,
         video_source=args.video,
-        output_path=args.output,
+        output_path=output_path,
         model_path=args.model,
         confidence=args.conf,
         device=resolve_device(args.device),

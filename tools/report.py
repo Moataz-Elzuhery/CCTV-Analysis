@@ -21,8 +21,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+
+DEFAULT_TZ = "Africa/Cairo"
 
 
 @dataclass(frozen=True)
@@ -46,21 +49,17 @@ def _assign_window_start(
     shift_start_hour: int = 0,
 ) -> pd.Series:
     """Map each timestamp to the start of its `window_hours` bucket aligned to `shift_start_hour`."""
+    local_naive = timestamps.dt.tz_localize(None) if timestamps.dt.tz is not None else timestamps
     offset = pd.Timedelta(hours=shift_start_hour)
-    shifted = timestamps - offset
+    shifted = local_naive - offset
     floored = shifted.dt.floor(f"{window_hours}h")
     return floored + offset
 
 
-def _parse_timestamps_dst_safe(series: pd.Series) -> pd.Series:
-    """Parse ISO-8601 timestamps safely across DST offset changes (e.g. +02:00 / +03:00)."""
-    first_valid = series.dropna()
-    target_tz = None
-    if not first_valid.empty:
-        sample_ts = pd.Timestamp(str(first_valid.iloc[0]))
-        target_tz = sample_ts.tzinfo
+def _parse_timestamps_dst_safe(series: pd.Series, tz_name: str = DEFAULT_TZ) -> pd.Series:
+    """Parse ISO-8601 timestamps safely across DST transitions using an IANA timezone."""
     parsed_utc = pd.to_datetime(series, utc=True)
-    return parsed_utc.dt.tz_convert(target_tz) if target_tz is not None else parsed_utc.dt.tz_localize(None)
+    return parsed_utc.dt.tz_convert(ZoneInfo(tz_name))
 
 
 def build_report(
@@ -71,6 +70,7 @@ def build_report(
     window: str = "24h",
     shift_start_hour: int = 0,
     customer_col: str = "customers",
+    tz: str = DEFAULT_TZ,
 ) -> ReportResult:
     """Aggregate per-second occupancy + dwell (+ optional crossings) CSVs into window summaries."""
     window_hours = _parse_window_hours(window)
@@ -82,7 +82,7 @@ def build_report(
 
     occ = occupancy_df.copy()
     if "timestamp" in occ.columns:
-        occ["_ts"] = _parse_timestamps_dst_safe(occ["timestamp"])
+        occ["_ts"] = _parse_timestamps_dst_safe(occ["timestamp"], tz)
     elif "time_s" in occ.columns:
         base = pd.Timestamp.now().normalize()
         occ["_ts"] = base + pd.to_timedelta(occ["time_s"], unit="s")
@@ -97,8 +97,9 @@ def build_report(
     has_entries = "entries" in occ.columns
     has_exits = "exits" in occ.columns
 
-    # Hourly breakdown (peak hours analysis)
-    occ["_hour"] = occ["_ts"].dt.floor("1h")
+    # Hourly breakdown (peak hours analysis) on local wall-clock time so DST
+    # fallback hours (e.g. Africa/Cairo 23:00) never raise AmbiguousTimeError.
+    occ["_hour"] = occ["_ts"].dt.tz_localize(None).dt.floor("1h")
     hourly_rows: list[dict[str, object]] = []
     for hour_start, grp in occ.groupby("_hour", sort=True):
         row: dict[str, object] = {
@@ -121,7 +122,7 @@ def build_report(
     dwell: pd.DataFrame | None = None
     if dwell_df is not None and not dwell_df.empty and "entered_at" in dwell_df.columns:
         dwell = dwell_df.copy()
-        dwell["_ts"] = _parse_timestamps_dst_safe(dwell["entered_at"])
+        dwell["_ts"] = _parse_timestamps_dst_safe(dwell["entered_at"], tz)
         dwell["_win"] = _assign_window_start(dwell["_ts"], window_hours, shift_start_hour)
 
     # Prepare crossings DataFrame if provided (exact entry/exit counts without max-min undercounting)
@@ -133,7 +134,7 @@ def build_report(
         and "direction" in crossings_df.columns
     ):
         crossings = crossings_df.copy()
-        crossings["_ts"] = _parse_timestamps_dst_safe(crossings["timestamp"])
+        crossings["_ts"] = _parse_timestamps_dst_safe(crossings["timestamp"], tz)
         crossings["_win"] = _assign_window_start(crossings["_ts"], window_hours, shift_start_hour)
 
     # Windowed summary (24h daily / 12h shift / 1h)
@@ -233,6 +234,11 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="hour of day (0-23) where windows start (default: 0)",
     )
+    parser.add_argument(
+        "--tz",
+        default=DEFAULT_TZ,
+        help=f"IANA timezone for DST-safe windowing (default: {DEFAULT_TZ})",
+    )
     parser.add_argument("--out", type=Path, default=None, help="optional CSV path for window summary")
     parser.add_argument("--hourly-out", type=Path, default=None, help="optional CSV path for hourly breakdown")
     return parser.parse_args()
@@ -269,6 +275,7 @@ def main() -> None:
         crossings_df,
         window=args.window,
         shift_start_hour=args.shift_start_hour,
+        tz=args.tz,
     )
 
     print(format_report_tables(result, args.window))
