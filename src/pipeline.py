@@ -250,7 +250,7 @@ def run_pipeline(
                                 for p in group
                             }
                             staff_ids = {p.track_id for p in staff}
-                            draw_zones(frame, zones_px, counts=counter.current_counts)
+                            draw_zones(frame, zones_px)
                             draw_zones(frame, staff_zones_px, color=BLUE)
                             if entry_line_px is not None:
                                 draw_entry_line(frame, entry_line_px[0], entry_line_px[1])
