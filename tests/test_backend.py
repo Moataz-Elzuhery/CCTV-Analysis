@@ -192,3 +192,71 @@ def test_issues_ingest_and_department_filter_api(tmp_path):
     ops_only = client.get("/api/issues?camera=cam04&department=operations").json()
     assert ops_only["count"] == 1
     assert ops_only["issues"][0]["issue_type"] == "cashier_absent"
+
+
+def test_multi_user_rbac_scopes_issues_by_department(tmp_path):
+    from src.backend.auth import create_or_update_user, hash_password, verify_password
+
+    h = hash_password("Pass!123")
+    assert verify_password("Pass!123", h) is True
+    assert verify_password("wrong", h) is False
+
+    db_url = f"sqlite:///{(tmp_path / 'rbac.db').as_posix()}"
+    occ_csv = _write_sample_csvs(tmp_path)
+    issues_csv = tmp_path / "cam04.issues.csv"
+    pd.DataFrame(
+        [
+            {
+                "issue_type": "cashier_absent",
+                "department": "operations",
+                "severity": "warning",
+                "started_at": "2026-12-22T10:10:00+02:00",
+                "ended_at": "2026-12-22T10:10:45+02:00",
+                "duration_s": 45.0,
+                "details": "Cashier absent",
+            },
+            {
+                "issue_type": "queue_congestion",
+                "department": "customer_service",
+                "severity": "critical",
+                "started_at": "2026-12-22T15:00:00+02:00",
+                "ended_at": "2026-12-22T15:00:30+02:00",
+                "duration_s": 30.0,
+                "details": "Queue congestion",
+            },
+        ]
+    ).to_csv(issues_csv, index=False)
+
+    engine = create_db_engine(db_url)
+    init_db(engine)
+    SessionLocal = make_session_factory(engine)
+    with SessionLocal() as session:
+        ingest_csv_bundle(session, "cam04", occ_csv)
+        create_or_update_user(session, "admin", "admin_pw", "all")
+        create_or_update_user(session, "ops_mgr", "ops_pw", "operations")
+        create_or_update_user(session, "cs_mgr", "cs_pw", "customer_service")
+
+    client = TestClient(create_app(db_url))
+
+    # Anonymous & bad password rejected once DB users exist
+    assert client.get("/api/issues").status_code == 401
+    assert client.get("/api/issues", auth=("ops_mgr", "bad")).status_code == 401
+
+    # Admin sees all departments
+    assert client.get("/api/me", auth=("admin", "admin_pw")).json() == {
+        "username": "admin", "department": "all"
+    }
+    assert client.get("/api/issues", auth=("admin", "admin_pw")).json()["count"] == 2
+
+    # Operations manager sees ONLY operations issues; cross-department query -> 403
+    ops_resp = client.get("/api/issues", auth=("ops_mgr", "ops_pw")).json()
+    assert ops_resp["count"] == 1
+    assert ops_resp["issues"][0]["department"] == "operations"
+    assert client.get(
+        "/api/issues?department=customer_service", auth=("ops_mgr", "ops_pw")
+    ).status_code == 403
+
+    # Customer service manager sees ONLY customer_service issues
+    cs_resp = client.get("/api/issues", auth=("cs_mgr", "cs_pw")).json()
+    assert cs_resp["count"] == 1
+    assert cs_resp["issues"][0]["department"] == "customer_service"

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     Float,
     Integer,
@@ -116,6 +117,17 @@ class OperationalIssueRecord(Base):
     ended_at: Mapped[object] = mapped_column(DateTime(timezone=True))
     duration_s: Mapped[float] = mapped_column(Float, default=0.0)
     details: Mapped[str] = mapped_column(String(256), default="")
+
+
+class DashboardUser(Base):
+    __tablename__ = "dashboard_users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(256))
+    # "all" | "operations" | "customer_service" | "food_safety"
+    department: Mapped[str] = mapped_column(String(48), default="all", index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
 def create_db_engine(database_url: str | None = None):

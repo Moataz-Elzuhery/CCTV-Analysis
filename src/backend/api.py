@@ -18,7 +18,9 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
+from src.backend.auth import verify_password
 from src.backend.db import (
+    DashboardUser,
     DwellVisitRecord,
     LineCrossingRecord,
     OccupancyRecord,
@@ -125,9 +127,43 @@ def create_app(
     )
     security = HTTPBasic(auto_error=False)
 
-    def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -> None:
+    def get_db():
+        with SessionLocal() as session:
+            yield session
+
+    def get_current_user(
+        credentials: HTTPBasicCredentials | None = Depends(security),
+        db: Session = Depends(get_db),
+    ) -> dict[str, str]:
+        has_db_users = (
+            db.scalars(
+                select(DashboardUser.id).where(DashboardUser.is_active.is_(True)).limit(1)
+            ).first()
+            is not None
+        )
+        if has_db_users:
+            if credentials is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Authentication required",
+                    headers={"WWW-Authenticate": "Basic"},
+                )
+            user = db.scalars(
+                select(DashboardUser).where(
+                    DashboardUser.username == credentials.username,
+                    DashboardUser.is_active.is_(True),
+                )
+            ).first()
+            if user is None or not verify_password(credentials.password, user.password_hash):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid credentials",
+                    headers={"WWW-Authenticate": "Basic"},
+                )
+            return {"username": user.username, "department": user.department}
+
         if not auth_password:
-            return
+            return {"username": "anonymous", "department": "all"}
         if credentials is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -142,23 +178,24 @@ def create_app(
                 detail="Invalid credentials",
                 headers={"WWW-Authenticate": "Basic"},
             )
+        return {"username": auth_user, "department": "all"}
 
-    def get_db():
-        with SessionLocal() as session:
-            yield session
-
-    fastapi_app = FastAPI(title="Remas CCTV Analytics API", version="0.6.1")
+    fastapi_app = FastAPI(title="Remas CCTV Analytics API", version="0.7.0")
 
     @fastapi_app.get("/health")
     def health():
         return {"status": "ok"}
 
-    @fastapi_app.get("/api/cameras", dependencies=[Depends(require_auth)])
+    @fastapi_app.get("/api/me")
+    def me(current_user: dict[str, str] = Depends(get_current_user)):
+        return current_user
+
+    @fastapi_app.get("/api/cameras", dependencies=[Depends(get_current_user)])
     def list_cameras(db: Session = Depends(get_db)):
         stmt = select(OccupancyRecord.camera).distinct().order_by(OccupancyRecord.camera)
         return {"cameras": list(db.scalars(stmt).all())}
 
-    @fastapi_app.get("/api/live", dependencies=[Depends(require_auth)])
+    @fastapi_app.get("/api/live", dependencies=[Depends(get_current_user)])
     def live_snapshot(
         camera: str | None = Query(default=None),
         tz: str = Query(default=DEFAULT_TZ),
@@ -181,7 +218,7 @@ def create_app(
             "exits": row.exits,
         }
 
-    @fastapi_app.get("/api/summary/daily", dependencies=[Depends(require_auth)])
+    @fastapi_app.get("/api/summary/daily", dependencies=[Depends(get_current_user)])
     def daily_summary(
         camera: str | None = Query(default=None),
         window: str = Query(default="24h"),
@@ -200,7 +237,7 @@ def create_app(
             "rows": result.summary.to_dict(orient="records"),
         }
 
-    @fastapi_app.get("/api/hourly", dependencies=[Depends(require_auth)])
+    @fastapi_app.get("/api/hourly", dependencies=[Depends(get_current_user)])
     def hourly_breakdown(
         camera: str | None = Query(default=None),
         days: int = Query(default=7, ge=1, le=365),
@@ -213,7 +250,7 @@ def create_app(
         result = build_report(occ_df, dwell_df, cross_df, window="24h", tz=tz)
         return {"tz": tz, "days": days, "rows": result.hourly.to_dict(orient="records")}
 
-    @fastapi_app.get("/api/dwell", dependencies=[Depends(require_auth)])
+    @fastapi_app.get("/api/dwell", dependencies=[Depends(get_current_user)])
     def dwell_stats(
         camera: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=500),
@@ -242,21 +279,34 @@ def create_app(
             ],
         }
 
-    @fastapi_app.get("/api/issues", dependencies=[Depends(require_auth)])
+    @fastapi_app.get("/api/issues")
     def list_issues(
         camera: str | None = Query(default=None),
         department: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=500),
         tz: str = Query(default=DEFAULT_TZ),
+        current_user: dict[str, str] = Depends(get_current_user),
         db: Session = Depends(get_db),
     ):
+        user_dept = current_user["department"]
+        if user_dept != "all":
+            if department is not None and department != user_dept:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Access restricted to department '{user_dept}'",
+                )
+            effective_department = user_dept
+        else:
+            effective_department = department
+
         stmt = select(OperationalIssueRecord).order_by(desc(OperationalIssueRecord.started_at)).limit(limit)
         if camera:
             stmt = stmt.where(OperationalIssueRecord.camera == camera)
-        if department:
-            stmt = stmt.where(OperationalIssueRecord.department == department)
+        if effective_department:
+            stmt = stmt.where(OperationalIssueRecord.department == effective_department)
         rows = db.scalars(stmt).all()
         return {
+            "department_scope": user_dept,
             "count": len(rows),
             "issues": [
                 {
@@ -273,7 +323,7 @@ def create_app(
             ],
         }
 
-    @fastapi_app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth)])
+    @fastapi_app.get("/", response_class=HTMLResponse, dependencies=[Depends(get_current_user)])
     def dashboard():
         return DASHBOARD_HTML
 
@@ -387,6 +437,11 @@ DASHBOARD_HTML = """<!doctype html>
     </div>
   </div>
 
+  <div class="card" style="margin-top:16px">
+    <h2 class="section-title">المشكلات والتنبيهات التشغيلية</h2>
+    <div id="issuesTable"><div class="empty">لا توجد مشكلات مسجّلة</div></div>
+  </div>
+
   <script>
     const camSel = document.getElementById('cameraSelect');
     const winSel = document.getElementById('windowSelect');
@@ -447,15 +502,39 @@ DASHBOARD_HTML = """<!doctype html>
       </table>`;
     }
 
+    function renderIssues(rows) {
+      const el = document.getElementById('issuesTable');
+      if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد مشكلات مسجّلة</div>'; return; }
+      const trs = rows.map(r => {
+        const badgeColor = r.severity === 'critical' ? '#ef4444' : '#f59e0b';
+        return `<tr>
+          <td style="direction:ltr">${(r.started_at || '').slice(0, 19).replace('T', ' ')}</td>
+          <td><span style="color:${badgeColor};font-weight:600">${r.severity}</span></td>
+          <td>${r.department}</td>
+          <td>${r.issue_type}</td>
+          <td>${r.duration_s}s</td>
+          <td>${r.details || '-'}</td>
+        </tr>`;
+      }).join('');
+      el.innerHTML = `<table>
+        <thead><tr>
+          <th>الوقت</th><th>الخطورة</th><th>القسم</th><th>النوع</th><th>المدة</th><th>التفاصيل</th>
+        </tr></thead>
+        <tbody>${trs}</tbody>
+      </table>`;
+    }
+
     async function refresh() {
       try {
         const cam = camSel.value ? `camera=${encodeURIComponent(camSel.value)}` : '';
         const q = cam ? `?${cam}` : '';
         const qs = `?window=${winSel.value}${cam ? '&' + cam : ''}`;
-        const [live, summary, hourly] = await Promise.all([
+        const [me, live, summary, hourly, issues] = await Promise.all([
+          fetchJson('/api/me'),
           fetchJson('/api/live' + q),
           fetchJson('/api/summary/daily' + qs),
           fetchJson('/api/hourly' + q),
+          fetchJson('/api/issues' + q),
         ]);
 
         if (live.has_data) {
@@ -473,7 +552,8 @@ DASHBOARD_HTML = """<!doctype html>
         }
         renderBars(hourly.rows);
         renderSummary(summary.rows);
-        statusEl.textContent = 'آخر تحديث: ' + new Date().toLocaleTimeString('ar-EG');
+        renderIssues(issues.issues || []);
+        statusEl.textContent = `المستخدم: ${me.username} (${me.department}) | آخر تحديث: ${new Date().toLocaleTimeString('ar-EG')}`;
       } catch (err) {
         statusEl.textContent = 'خطأ في التحديث: ' + err.message;
       }
