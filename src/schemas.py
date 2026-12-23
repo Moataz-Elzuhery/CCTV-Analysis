@@ -90,3 +90,16 @@ class DwellRecord:
     enter_time_s: float
     exit_time_s: float
     duration_s: float
+
+
+@dataclass(frozen=True)
+class OperationalIssue:
+    """Actionable operational or service issue routed to a responsible department."""
+
+    issue_type: str  # "cashier_absent" | "cashier_absent_with_queue" | "queue_congestion"
+    department: str  # "operations" | "customer_service" | "food_safety"
+    severity: str    # "warning" | "critical"
+    started_at: str
+    ended_at: str
+    duration_s: float
+    details: str

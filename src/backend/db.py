@@ -101,6 +101,23 @@ class LineCrossingRecord(Base):
     time_s: Mapped[float] = mapped_column(Float, default=0.0)
 
 
+class OperationalIssueRecord(Base):
+    __tablename__ = "operational_issues"
+    __table_args__ = (
+        UniqueConstraint("camera", "issue_type", "started_at", name="uq_issue_cam_type_start"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    camera: Mapped[str] = mapped_column(String(64), index=True)
+    issue_type: Mapped[str] = mapped_column(String(48), index=True)
+    department: Mapped[str] = mapped_column(String(48), index=True)
+    severity: Mapped[str] = mapped_column(String(16))
+    started_at: Mapped[object] = mapped_column(DateTime(timezone=True), index=True)
+    ended_at: Mapped[object] = mapped_column(DateTime(timezone=True))
+    duration_s: Mapped[float] = mapped_column(Float, default=0.0)
+    details: Mapped[str] = mapped_column(String(256), default="")
+
+
 def create_db_engine(database_url: str | None = None):
     url = get_database_url(database_url)
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}

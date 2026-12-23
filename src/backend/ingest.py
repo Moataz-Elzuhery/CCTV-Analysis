@@ -32,6 +32,7 @@ from src.backend.db import (
     DwellVisitRecord,
     LineCrossingRecord,
     OccupancyRecord,
+    OperationalIssueRecord,
     ZoneEventRecord,
     create_db_engine,
     init_db,
@@ -47,6 +48,7 @@ class IngestStats:
     events: int = 0
     dwell: int = 0
     crossings: int = 0
+    issues: int = 0
 
 
 def _to_utc_dt(value: object) -> datetime:
@@ -272,6 +274,38 @@ def ingest_crossings_csv(
     return inserted
 
 
+def ingest_issues_csv(
+    session: Session,
+    camera: str,
+    csv_path: Path,
+    *,
+    offsets: dict[str, dict[str, int]] | None = None,
+) -> int:
+    state = offsets if offsets is not None else {}
+    rows, new_offset, file_size = _read_new_csv_rows(csv_path, state)
+    if not rows:
+        if csv_path.is_file():
+            state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
+        return 0
+    records = [
+        OperationalIssueRecord(
+            camera=camera,
+            issue_type=str(r["issue_type"]),
+            department=str(r["department"]),
+            severity=str(r["severity"]),
+            started_at=_to_utc_dt(r["started_at"]),
+            ended_at=_to_utc_dt(r["ended_at"]),
+            duration_s=float(r.get("duration_s") or 0.0),
+            details=str(r.get("details") or ""),
+        )
+        for r in rows
+        if r.get("issue_type") and r.get("started_at")
+    ]
+    inserted = _insert_ignore_duplicates(session, records)
+    state[str(csv_path.resolve())] = {"offset": new_offset, "size": file_size}
+    return inserted
+
+
 def ingest_csv_bundle(
     session: Session,
     camera: str,
@@ -280,9 +314,10 @@ def ingest_csv_bundle(
     events_csv: Path | None = None,
     dwell_csv: Path | None = None,
     crossings_csv: Path | None = None,
+    issues_csv: Path | None = None,
     state_path: Path | None = None,
 ) -> IngestStats:
-    """Ingest an occupancy CSV and sibling `.events.csv`, `.dwell.csv`, `.crossings.csv`."""
+    """Ingest an occupancy CSV and sibling `.events.csv`, `.dwell.csv`, `.crossings.csv`, `.issues.csv`."""
     base_name = occupancy_csv.name
     if events_csv is None:
         candidate = occupancy_csv.with_name(base_name.replace(".occupancy.csv", ".events.csv"))
@@ -293,6 +328,9 @@ def ingest_csv_bundle(
     if crossings_csv is None:
         candidate = occupancy_csv.with_name(base_name.replace(".occupancy.csv", ".crossings.csv"))
         crossings_csv = candidate if candidate != occupancy_csv else None
+    if issues_csv is None:
+        candidate = occupancy_csv.with_name(base_name.replace(".occupancy.csv", ".issues.csv"))
+        issues_csv = candidate if candidate != occupancy_csv else None
 
     offsets = _load_offsets(state_path)
     stats = IngestStats(
@@ -305,6 +343,9 @@ def ingest_csv_bundle(
             ingest_crossings_csv(session, camera, crossings_csv, offsets=offsets)
             if crossings_csv
             else 0
+        ),
+        issues=(
+            ingest_issues_csv(session, camera, issues_csv, offsets=offsets) if issues_csv else 0
         ),
     )
     _save_offsets(state_path, offsets)
@@ -360,11 +401,12 @@ def main() -> None:
                 crossings_csv=args.crossings,
                 state_path=state_path,
             )
-        total_new = stats.occupancy + stats.events + stats.dwell + stats.crossings
+        total_new = stats.occupancy + stats.events + stats.dwell + stats.crossings + stats.issues
         if total_new > 0 or not args.watch:
             print(
                 f"Ingested ({args.camera}) -> occupancy={stats.occupancy} | "
-                f"events={stats.events} | dwell={stats.dwell} | crossings={stats.crossings}",
+                f"events={stats.events} | dwell={stats.dwell} | crossings={stats.crossings} | "
+                f"issues={stats.issues}",
                 flush=True,
             )
         if not args.watch or stop_event.wait(max(0.5, args.interval)):

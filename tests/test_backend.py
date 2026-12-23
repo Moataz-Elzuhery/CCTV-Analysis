@@ -148,3 +148,47 @@ def test_dashboard_basic_auth_protects_routes_when_password_is_set(tmp_path):
     # Valid credentials succeed
     assert client.get("/", auth=("admin", "secret")).status_code == 200
     assert client.get("/api/live", auth=("admin", "secret")).status_code == 200
+
+
+def test_issues_ingest_and_department_filter_api(tmp_path):
+    db_url = f"sqlite:///{(tmp_path / 'issues.db').as_posix()}"
+    occ_csv = _write_sample_csvs(tmp_path)
+    issues_csv = tmp_path / "cam04.issues.csv"
+    pd.DataFrame(
+        [
+            {
+                "issue_type": "cashier_absent",
+                "department": "operations",
+                "severity": "warning",
+                "started_at": "2026-12-22T10:10:00+02:00",
+                "ended_at": "2026-12-22T10:10:45+02:00",
+                "duration_s": 45.0,
+                "details": "Cashier absent for 45.0s",
+            },
+            {
+                "issue_type": "queue_congestion",
+                "department": "customer_service",
+                "severity": "critical",
+                "started_at": "2026-12-22T15:00:00+02:00",
+                "ended_at": "2026-12-22T15:00:30+02:00",
+                "duration_s": 30.0,
+                "details": "Queue congestion for 30.0s (peak=6)",
+            },
+        ]
+    ).to_csv(issues_csv, index=False)
+
+    engine = create_db_engine(db_url)
+    init_db(engine)
+    SessionLocal = make_session_factory(engine)
+    with SessionLocal() as session:
+        first = ingest_csv_bundle(session, "cam04", occ_csv)
+        second = ingest_csv_bundle(session, "cam04", occ_csv)
+    assert first.issues == 2
+    assert second.issues == 0
+
+    client = TestClient(create_app(db_url))
+    all_issues = client.get("/api/issues?camera=cam04").json()
+    assert all_issues["count"] == 2
+    ops_only = client.get("/api/issues?camera=cam04&department=operations").json()
+    assert ops_only["count"] == 1
+    assert ops_only["issues"][0]["issue_type"] == "cashier_absent"

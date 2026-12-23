@@ -136,6 +136,7 @@ def main() -> None:
     csv_path = settings.output_path.with_suffix(".events.csv")
     occupancy_path = settings.output_path.with_suffix(".occupancy.csv")
     dwell_path = settings.output_path.with_suffix(".dwell.csv")
+    issues_path = settings.output_path.with_suffix(".issues.csv")
     crossings_path = (
         settings.output_path.with_suffix(".crossings.csv")
         if settings.entry_line is not None
@@ -151,6 +152,7 @@ def main() -> None:
         occupancy_csv_path=occupancy_path,
         line_events_csv_path=crossings_path,
         dwell_csv_path=dwell_path,
+        issues_csv_path=issues_path,
         stop_event=stop_event,
         keep_history=not (headless or is_stream),
         append_csv=args.append or is_stream,
@@ -170,19 +172,21 @@ def main() -> None:
         if summary.dwell_visits > 0
         else ""
     )
+    issue_stats = f" | issues={summary.issue_count}" if summary.issue_count > 0 else ""
     logger.info(
-        "Done: %d frames | %s | staff_peak=%d%s%s",
+        "Done: %d frames | %s | staff_peak=%d%s%s%s",
         summary.frames_processed,
         zone_stats,
         summary.peak_staff,
         line_stats,
         dwell_stats,
+        issue_stats,
     )
     video_info = str(settings.output_path) if settings.save_video else "(skipped)"
     crossings_info = f" | Crossings: {crossings_path}" if crossings_path is not None else ""
     logger.info(
-        "Video: %s | Events: %s | Occupancy: %s | Dwell: %s%s",
-        video_info, csv_path, occupancy_path, dwell_path, crossings_info,
+        "Video: %s | Events: %s | Occupancy: %s | Dwell: %s | Issues: %s%s",
+        video_info, csv_path, occupancy_path, dwell_path, issues_path, crossings_info,
     )
 
 

@@ -20,12 +20,21 @@ from src.counter import LineCounter
 from src.csv_sinks import (
     StreamingDwellWriter,
     StreamingEventsWriter,
+    StreamingIssuesWriter,
     StreamingLineEventsWriter,
     StreamingOccupancyWriter,
     now_iso,
 )
 from src.dwell import DwellTracker
-from src.schemas import CountEvent, DwellRecord, OccupancySample, TrackedPerson, ZoneCountEvent
+from src.operations import OperationsMonitor
+from src.schemas import (
+    CountEvent,
+    DwellRecord,
+    OccupancySample,
+    OperationalIssue,
+    TrackedPerson,
+    ZoneCountEvent,
+)
 from src.staff_classifier import StaffClassifier, UniformStaffClassifier
 from src.track_filter import TrackConfirmer
 from src.video_reader import VideoReader
@@ -55,10 +64,12 @@ class RunSummary:
     dwell_visits: int = 0
     avg_dwell_s: float = 0.0
     max_dwell_s: float = 0.0
+    issue_count: int = 0
     unique_track_ids: dict[str, set[int]] = field(default_factory=dict)
     events: list[ZoneCountEvent] = field(default_factory=list)
     line_events: list[CountEvent] = field(default_factory=list)
     dwell_records: list[DwellRecord] = field(default_factory=list)
+    issues: list[OperationalIssue] = field(default_factory=list)
     occupancy: list[OccupancySample] = field(default_factory=list)
 
 
@@ -78,6 +89,7 @@ def run_pipeline(
     occupancy_csv_path: Path | None = None,
     line_events_csv_path: Path | None = None,
     dwell_csv_path: Path | None = None,
+    issues_csv_path: Path | None = None,
     stop_event: threading.Event | None = None,
     keep_history: bool = True,
     append_csv: bool = False,
@@ -135,6 +147,8 @@ def run_pipeline(
                 )
             counter = ZoneCounter(zones_px, track_unique_ids=keep_history)
             dwell_tracker = DwellTracker(min_dwell_s=min_dwell_s)
+            cashier_zone_px = staff_zones_px.get("left_counter") or staff_zones_px.get("cashier")
+            ops_monitor = OperationsMonitor(cashier_zone=cashier_zone_px)
 
             min_interval_s = (
                 (1.0 / settings.process_fps)
@@ -185,6 +199,11 @@ def run_pipeline(
                     if dwell_csv_path is not None
                     else None
                 )
+                issues_sink = (
+                    stack.enter_context(StreamingIssuesWriter(issues_csv_path, append=append_csv))
+                    if issues_csv_path is not None
+                    else None
+                )
 
                 try:
                     for frame_index, frame in reader.frames_with_index(stride=stride):
@@ -211,6 +230,18 @@ def run_pipeline(
                                 dwell_sink.write(completed_dwell)
                             if keep_history:
                                 summary.dwell_records.extend(completed_dwell)
+
+                        new_issues = ops_monitor.update(
+                            staff=staff,
+                            queue_count=counter.current_counts.get("queue", 0),
+                            time_s=time_s,
+                            timestamp=ts,
+                        )
+                        if new_issues:
+                            if issues_sink is not None:
+                                issues_sink.write(new_issues)
+                            if keep_history:
+                                summary.issues.extend(new_issues)
 
                         if update.events:
                             stamped_events = [replace(e, timestamp=ts) for e in update.events]
@@ -294,12 +325,21 @@ def run_pipeline(
                             dwell_sink.write(flushed_dwell)
                         if keep_history:
                             summary.dwell_records.extend(flushed_dwell)
+                    flushed_issues = ops_monitor.flush()
+                    if flushed_issues:
+                        if issues_sink is not None:
+                            issues_sink.write(flushed_issues)
+                        if keep_history:
+                            summary.issues.extend(flushed_issues)
 
         summary.peak_counts = dict(counter.peak_counts)
         summary.total_customers = dwell_tracker.zone_total("customers")
         summary.dwell_visits = dwell_tracker.completed_visits
         summary.avg_dwell_s = dwell_tracker.avg_dwell_s
         summary.max_dwell_s = dwell_tracker.max_dwell_s
+        summary.issue_count = (
+            ops_monitor.cashier_absence_count + ops_monitor.queue_congestion_count
+        )
         if line_counter is not None:
             summary.entries = line_counter.entries
             summary.exits = line_counter.exits

@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, TextIO
 
-from src.schemas import CountEvent, DwellRecord, ZoneCountEvent
+from src.schemas import CountEvent, DwellRecord, OperationalIssue, ZoneCountEvent
 
 
 def now_iso() -> str:
@@ -218,6 +218,47 @@ class StreamingDwellWriter:
                 rec.enter_time_s,
                 rec.exit_time_s,
                 rec.duration_s,
+            ])
+            wrote = True
+        if wrote:
+            self._file.flush()
+
+    def __exit__(self, *exc_info) -> None:
+        if self._file is not None:
+            self._file.flush()
+            self._file.close()
+            self._file = None
+            self._writer = None
+
+
+class StreamingIssuesWriter:
+    """Streams `OperationalIssue` rows to CSV with immediate flush and header validation."""
+
+    HEADER = ["issue_type", "department", "severity", "started_at", "ended_at", "duration_s", "details"]
+
+    def __init__(self, path: Path, *, append: bool = False) -> None:
+        self._path = path
+        self._append = append
+        self._file = None
+        self._writer = None
+
+    def __enter__(self) -> "StreamingIssuesWriter":
+        self._file, self._writer = _open_csv(self._path, self.HEADER, self._append)
+        return self
+
+    def write(self, issues: Iterable[OperationalIssue]) -> None:
+        if self._writer is None or self._file is None:
+            return
+        wrote = False
+        for issue in issues:
+            self._writer.writerow([
+                issue.issue_type,
+                issue.department,
+                issue.severity,
+                issue.started_at,
+                issue.ended_at,
+                issue.duration_s,
+                issue.details,
             ])
             wrote = True
         if wrote:

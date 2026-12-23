@@ -22,6 +22,7 @@ from src.backend.db import (
     DwellVisitRecord,
     LineCrossingRecord,
     OccupancyRecord,
+    OperationalIssueRecord,
     create_db_engine,
     init_db,
     make_session_factory,
@@ -236,6 +237,37 @@ def create_app(
                     "entered_at": _to_local_iso(r.entered_at, tz),
                     "exited_at": _to_local_iso(r.exited_at, tz),
                     "duration_s": r.duration_s,
+                }
+                for r in rows
+            ],
+        }
+
+    @fastapi_app.get("/api/issues", dependencies=[Depends(require_auth)])
+    def list_issues(
+        camera: str | None = Query(default=None),
+        department: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+        tz: str = Query(default=DEFAULT_TZ),
+        db: Session = Depends(get_db),
+    ):
+        stmt = select(OperationalIssueRecord).order_by(desc(OperationalIssueRecord.started_at)).limit(limit)
+        if camera:
+            stmt = stmt.where(OperationalIssueRecord.camera == camera)
+        if department:
+            stmt = stmt.where(OperationalIssueRecord.department == department)
+        rows = db.scalars(stmt).all()
+        return {
+            "count": len(rows),
+            "issues": [
+                {
+                    "camera": r.camera,
+                    "issue_type": r.issue_type,
+                    "department": r.department,
+                    "severity": r.severity,
+                    "started_at": _to_local_iso(r.started_at, tz),
+                    "ended_at": _to_local_iso(r.ended_at, tz),
+                    "duration_s": r.duration_s,
+                    "details": r.details,
                 }
                 for r in rows
             ],
