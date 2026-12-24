@@ -20,6 +20,7 @@ from src.config import PROJECT_ROOT, Settings, resolve_device
 from src.detector import load_yolo_model
 from src.logging_setup import setup_logging
 from src.pipeline import run_pipeline
+from src.ppe_checker import PPEChecker
 from src.staff_classifier import ModelStaffClassifier
 from src.tracker import PersonTracker
 
@@ -132,11 +133,19 @@ def main() -> None:
             model=load_yolo_model(settings.staff_classifier_path),
             device=settings.device,
         )
+    ppe_checker = None
+    if settings.ppe_model_path is not None:
+        logger.info("Using PPE compliance model: %s", settings.ppe_model_path)
+        ppe_checker = PPEChecker(
+            model=load_yolo_model(settings.ppe_model_path),
+            device=settings.device,
+        )
 
     csv_path = settings.output_path.with_suffix(".events.csv")
     occupancy_path = settings.output_path.with_suffix(".occupancy.csv")
     dwell_path = settings.output_path.with_suffix(".dwell.csv")
     issues_path = settings.output_path.with_suffix(".issues.csv")
+    heatmap_path = settings.output_path.with_suffix(".heatmap.png")
     crossings_path = (
         settings.output_path.with_suffix(".crossings.csv")
         if settings.entry_line is not None
@@ -153,6 +162,8 @@ def main() -> None:
         line_events_csv_path=crossings_path,
         dwell_csv_path=dwell_path,
         issues_csv_path=issues_path,
+        heatmap_path=heatmap_path,
+        ppe_checker=ppe_checker,
         stop_event=stop_event,
         keep_history=not (headless or is_stream),
         append_csv=args.append or is_stream,
@@ -173,20 +184,33 @@ def main() -> None:
         else ""
     )
     issue_stats = f" | issues={summary.issue_count}" if summary.issue_count > 0 else ""
+    conv_stats = (
+        f" | converted={summary.converted_visits} | no_purchase={summary.no_purchase_visits}"
+        f" ({summary.conversion_rate_pct:.1f}%)"
+        if (summary.converted_visits + summary.no_purchase_visits) > 0
+        else ""
+    )
+    ppe_stats = (
+        f" | ppe_compliance={summary.ppe_compliance_pct:.1f}%"
+        if summary.ppe_compliance_pct is not None
+        else ""
+    )
     logger.info(
-        "Done: %d frames | %s | staff_peak=%d%s%s%s",
+        "Done: %d frames | %s | staff_peak=%d%s%s%s%s%s",
         summary.frames_processed,
         zone_stats,
         summary.peak_staff,
         line_stats,
         dwell_stats,
         issue_stats,
+        conv_stats,
+        ppe_stats,
     )
     video_info = str(settings.output_path) if settings.save_video else "(skipped)"
     crossings_info = f" | Crossings: {crossings_path}" if crossings_path is not None else ""
     logger.info(
-        "Video: %s | Events: %s | Occupancy: %s | Dwell: %s | Issues: %s%s",
-        video_info, csv_path, occupancy_path, dwell_path, issues_path, crossings_info,
+        "Video: %s | Events: %s | Occupancy: %s | Dwell: %s | Issues: %s | Heatmap: %s%s",
+        video_info, csv_path, occupancy_path, dwell_path, issues_path, heatmap_path, crossings_info,
     )
 
 

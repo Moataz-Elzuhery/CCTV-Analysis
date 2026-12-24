@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import Settings
+from src.conversion import NoPurchaseTracker
 from src.counter import LineCounter
 from src.csv_sinks import (
     StreamingDwellWriter,
@@ -26,7 +27,9 @@ from src.csv_sinks import (
     now_iso,
 )
 from src.dwell import DwellTracker
+from src.heatmap import HeatmapAccumulator
 from src.operations import OperationsMonitor
+from src.ppe_checker import PPEChecker
 from src.schemas import (
     CountEvent,
     DwellRecord,
@@ -65,6 +68,10 @@ class RunSummary:
     avg_dwell_s: float = 0.0
     max_dwell_s: float = 0.0
     issue_count: int = 0
+    converted_visits: int = 0
+    no_purchase_visits: int = 0
+    conversion_rate_pct: float = 0.0
+    ppe_compliance_pct: float | None = None
     unique_track_ids: dict[str, set[int]] = field(default_factory=dict)
     events: list[ZoneCountEvent] = field(default_factory=list)
     line_events: list[CountEvent] = field(default_factory=list)
@@ -90,6 +97,8 @@ def run_pipeline(
     line_events_csv_path: Path | None = None,
     dwell_csv_path: Path | None = None,
     issues_csv_path: Path | None = None,
+    heatmap_path: Path | None = None,
+    ppe_checker: PPEChecker | None = None,
     stop_event: threading.Event | None = None,
     keep_history: bool = True,
     append_csv: bool = False,
@@ -149,6 +158,17 @@ def run_pipeline(
             dwell_tracker = DwellTracker(min_dwell_s=min_dwell_s)
             cashier_zone_px = staff_zones_px.get("left_counter") or staff_zones_px.get("cashier")
             ops_monitor = OperationsMonitor(cashier_zone=cashier_zone_px)
+            heatmap = (
+                HeatmapAccumulator(info.width, info.height)
+                if heatmap_path is not None
+                else None
+            )
+            heatmap_bg: np.ndarray | None = None
+            conversion_tracker = (
+                NoPurchaseTracker(min_visit_s=min_dwell_s)
+                if "queue" in zones_px
+                else None
+            )
 
             min_interval_s = (
                 (1.0 / settings.process_fps)
@@ -220,9 +240,20 @@ def run_pipeline(
                         )
 
                         step_index = summary.frames_processed
+                        if heatmap is not None and heatmap_bg is None:
+                            heatmap_bg = frame.copy()
                         confirmed = confirmer.filter(tracker.track(frame), step_index)
                         customers, staff = _split_roles(frame, confirmed, classifier, step_index)
                         update = counter.update(customers, frame_index)
+
+                        if heatmap is not None:
+                            heatmap.update(update.people_by_zone.get("customers", []))
+                        if conversion_tracker is not None:
+                            conversion_tracker.update(
+                                customers_in_store=update.people_by_zone.get("customers", []),
+                                customers_at_checkout=update.people_by_zone.get("queue", []),
+                                time_s=time_s,
+                            )
 
                         completed_dwell = dwell_tracker.update(update.people_by_zone, time_s, ts)
                         if completed_dwell:
@@ -242,6 +273,16 @@ def run_pipeline(
                                 issues_sink.write(new_issues)
                             if keep_history:
                                 summary.issues.extend(new_issues)
+
+                        if ppe_checker is not None:
+                            ppe_issues = ppe_checker.check(
+                                frame, staff, time_s=time_s, timestamp=ts
+                            )
+                            if ppe_issues:
+                                if issues_sink is not None:
+                                    issues_sink.write(ppe_issues)
+                                if keep_history:
+                                    summary.issues.extend(ppe_issues)
 
                         if update.events:
                             stamped_events = [replace(e, timestamp=ts) for e in update.events]
@@ -326,11 +367,17 @@ def run_pipeline(
                         if keep_history:
                             summary.dwell_records.extend(flushed_dwell)
                     flushed_issues = ops_monitor.flush()
+                    if ppe_checker is not None:
+                        flushed_issues.extend(ppe_checker.flush())
                     if flushed_issues:
                         if issues_sink is not None:
                             issues_sink.write(flushed_issues)
                         if keep_history:
                             summary.issues.extend(flushed_issues)
+                    if conversion_tracker is not None:
+                        conversion_tracker.flush()
+                    if heatmap is not None and heatmap_path is not None:
+                        heatmap.save(heatmap_path, background=heatmap_bg)
 
         summary.peak_counts = dict(counter.peak_counts)
         summary.total_customers = dwell_tracker.zone_total("customers")
@@ -338,8 +385,16 @@ def run_pipeline(
         summary.avg_dwell_s = dwell_tracker.avg_dwell_s
         summary.max_dwell_s = dwell_tracker.max_dwell_s
         summary.issue_count = (
-            ops_monitor.cashier_absence_count + ops_monitor.queue_congestion_count
+            ops_monitor.cashier_absence_count
+            + ops_monitor.queue_congestion_count
+            + (ppe_checker.violation_count if ppe_checker is not None else 0)
         )
+        if ppe_checker is not None and ppe_checker.total_checks > 0:
+            summary.ppe_compliance_pct = ppe_checker.compliance_rate_pct
+        if conversion_tracker is not None:
+            summary.converted_visits = conversion_tracker.converted_visits
+            summary.no_purchase_visits = conversion_tracker.no_purchase_visits
+            summary.conversion_rate_pct = conversion_tracker.conversion_rate_pct
         if line_counter is not None:
             summary.entries = line_counter.entries
             summary.exits = line_counter.exits

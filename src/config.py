@@ -78,6 +78,9 @@ class Settings:
     # Optional trained crop classifier (e.g. models/staff_cls.pt). When set, replaces
     # the color heuristic with batched neural classification + per-track voting.
     staff_classifier_path: Path | None = None
+    # Optional trained PPE detection model (gloves, mask, hair_cover). When set,
+    # violations are emitted to *.issues.csv under department="food_safety".
+    ppe_model_path: Path | None = None
 
     # Optional per-camera JSON config (see configs/cameras/cam04.json).
     camera_config: Path | None = None
@@ -257,6 +260,7 @@ _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "MIN_TRACK_SECONDS": ("min_track_seconds", float),
     "STAFF_WHITE_THRESHOLD": ("staff_white_threshold", float),
     "STAFF_CLASSIFIER_PATH": ("staff_classifier_path", _as_path),
+    "PPE_MODEL_PATH": ("ppe_model_path", _as_path),
     "LOG_DIR": ("log_dir", _as_path),
     "RECONNECT_DELAY_S": ("reconnect_delay_s", float),
     "MAX_RECONNECT_ATTEMPTS": ("max_reconnect_attempts", int),
