@@ -44,3 +44,31 @@ def test_extract_crops_respects_per_track_limit_and_gap(tmp_path):
 
     assert counts == {"staff": 0, "customer": 4}  # 2 tracks * max 2 crops each
     assert len(list((out_dir / "customer").glob("*.jpg"))) == 4
+
+
+def test_extract_crops_staff_only_saves_flat_for_ppe_labeling(tmp_path):
+    video = tmp_path / "clip.mp4"
+    write_dummy_video(video, frames=20, size=(200, 120))  # 10 FPS = 2 seconds
+    out_dir = tmp_path / "ppe_raw"
+    settings = Settings(
+        video_source=str(video),
+        min_track_seconds=0.1,
+        # Track 1 (feet at x=65, y=90) is inside staff_zone; track 2 (feet at x=125, y=90) is outside
+        staff_zones={"counter": ((0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0))},
+    )
+
+    counts = extract_crops(
+        video_source=str(video),
+        output_dir=out_dir,
+        tracker=_TwoPeopleTracker(),
+        settings=settings,
+        every_seconds_per_track=1.0,
+        max_per_track=2,
+        staff_only=True,
+        padding=0.10,
+    )
+
+    assert counts == {"staff": 2, "customer": 0}
+    assert not (out_dir / "staff").exists()
+    assert not (out_dir / "customer").exists()
+    assert len(list(out_dir.glob("*.jpg"))) == 2

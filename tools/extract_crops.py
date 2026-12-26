@@ -24,7 +24,7 @@ from src.config import PROJECT_ROOT, Settings, resolve_device
 from src.detector import load_yolo_model
 from src.pipeline import Tracker
 from src.schemas import BoundingBox
-from src.staff_classifier import UniformStaffClassifier
+from src.staff_classifier import ModelStaffClassifier, StaffClassifier, UniformStaffClassifier
 from src.track_filter import TrackConfirmer
 from src.tracker import PersonTracker
 from src.video_reader import VideoReader
@@ -64,12 +64,25 @@ def extract_crops(
     max_per_track: int = 6,
     min_width: int = 32,
     min_height: int = 48,
+    *,
+    staff_only: bool = False,
+    padding: float = 0.05,
+    staff_classifier: StaffClassifier | None = None,
 ) -> dict[str, int]:
-    """Run tracking on `video_source` and save person crops into `staff/` and `customer/`."""
-    staff_dir = output_dir / "staff"
-    customer_dir = output_dir / "customer"
-    staff_dir.mkdir(parents=True, exist_ok=True)
-    customer_dir.mkdir(parents=True, exist_ok=True)
+    """Run tracking on `video_source` and save person crops.
+
+    When `staff_only=True`, saves ONLY confirmed staff crops flat into `output_dir`
+    (ready to upload straight to Roboflow / LabelImg for PPE labeling).
+    """
+    if staff_only:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        staff_dir = output_dir
+        customer_dir = output_dir
+    else:
+        staff_dir = output_dir / "staff"
+        customer_dir = output_dir / "customer"
+        staff_dir.mkdir(parents=True, exist_ok=True)
+        customer_dir.mkdir(parents=True, exist_ok=True)
 
     counts = {"staff": 0, "customer": 0}
     saved_per_track: dict[int, int] = {}
@@ -85,26 +98,37 @@ def extract_crops(
         )
         effective_fps = info.fps / stride
         gap_frames = max(1, round(info.fps * every_seconds_per_track))
+        staff_zones_px = settings.staff_zones_in_pixels(info.width, info.height)
 
         confirmer = TrackConfirmer(settings.min_track_frames(effective_fps))
-        classifier = UniformStaffClassifier(
-            white_threshold=settings.staff_white_threshold,
-            staff_zones=settings.staff_zones_in_pixels(info.width, info.height),
-        )
+        if staff_classifier is not None:
+            if (
+                hasattr(staff_classifier, "set_staff_zones")
+                and not getattr(staff_classifier, "staff_zones", None)
+            ):
+                staff_classifier.set_staff_zones(staff_zones_px)
+            classifier: StaffClassifier = staff_classifier
+        else:
+            classifier = UniformStaffClassifier(
+                white_threshold=settings.staff_white_threshold,
+                staff_zones=staff_zones_px,
+            )
 
         step_index = 0
-        for frame_index, frame in enumerate(reader.frames()):
-            if frame_index % stride != 0:
-                continue
-
+        for frame_index, frame in reader.frames_with_index(stride=stride):
             confirmed = confirmer.filter(tracker.track(frame), step_index)
             customers, staff = classifier.classify(frame, confirmed, step_index)
             step_index += 1
 
-            for role, group, target_dir in (
-                ("staff", staff, staff_dir),
-                ("customer", customers, customer_dir),
-            ):
+            groups = (
+                (("staff", staff, staff_dir),)
+                if staff_only
+                else (
+                    ("staff", staff, staff_dir),
+                    ("customer", customers, customer_dir),
+                )
+            )
+            for role, group, target_dir in groups:
                 for person in group:
                     tid = person.track_id
                     if saved_per_track.get(tid, 0) >= max_per_track:
@@ -114,7 +138,11 @@ def extract_crops(
                         continue
 
                     crop = crop_person(
-                        frame, person.box, min_width=min_width, min_height=min_height
+                        frame,
+                        person.box,
+                        padding=padding,
+                        min_width=min_width,
+                        min_height=min_height,
                     )
                     if crop is None:
                         continue
@@ -143,6 +171,17 @@ def main() -> None:
     parser.add_argument(
         "--max-per-track", type=int, default=6, help="max crops saved per track ID"
     )
+    parser.add_argument(
+        "--staff-only",
+        action="store_true",
+        help="save only staff crops flat into --out (ideal for PPE labeling on Roboflow/LabelImg)",
+    )
+    parser.add_argument(
+        "--padding",
+        type=float,
+        default=None,
+        help="crop padding ratio (default: 0.10 for --staff-only, 0.05 otherwise)",
+    )
     args = parser.parse_args()
 
     device = resolve_device(defaults.device)
@@ -154,6 +193,14 @@ def main() -> None:
         tracker_config=defaults.tracker_config,
         iou=defaults.iou,
     )
+    staff_classifier = None
+    if args.staff_only and defaults.staff_classifier_path is not None:
+        staff_classifier = ModelStaffClassifier(
+            model=load_yolo_model(defaults.staff_classifier_path),
+            device=device,
+        )
+
+    padding = args.padding if args.padding is not None else (0.10 if args.staff_only else 0.05)
     counts = extract_crops(
         video_source=args.video,
         output_dir=args.out,
@@ -161,10 +208,18 @@ def main() -> None:
         settings=defaults,
         every_seconds_per_track=args.every,
         max_per_track=args.max_per_track,
+        min_width=48 if args.staff_only else 32,
+        min_height=64 if args.staff_only else 48,
+        staff_only=args.staff_only,
+        padding=padding,
+        staff_classifier=staff_classifier,
     )
-    print(
-        f"Saved {counts['staff']} staff crops and {counts['customer']} customer crops into {args.out}"
-    )
+    if args.staff_only:
+        print(f"Saved {counts['staff']} staff-only crops (for PPE labeling) into {args.out}")
+    else:
+        print(
+            f"Saved {counts['staff']} staff crops and {counts['customer']} customer crops into {args.out}"
+        )
 
 
 if __name__ == "__main__":
