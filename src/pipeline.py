@@ -249,8 +249,11 @@ def run_pipeline(
                         step_index = summary.frames_processed
                         if heatmap is not None and heatmap_bg is None:
                             heatmap_bg = frame.copy()
+                        # 1. Track & confirm
                         confirmed = confirmer.filter(tracker.track(frame), step_index)
+                        # 2. Classify staff vs customers
                         customers, staff = _split_roles(frame, confirmed, classifier, step_index)
+                        # 3. Update zones, dwell, operations, PPE, heatmap
                         update = counter.update(customers, frame_index)
 
                         if heatmap is not None:
@@ -310,6 +313,7 @@ def run_pipeline(
                         if len(staff) > summary.peak_staff:
                             summary.peak_staff = len(staff)
 
+                        # 4. Stream per-second snapshot & draw overlays
                         current_sec = int(time_s)
                         if current_sec > last_sampled_sec:
                             last_sampled_sec = current_sec

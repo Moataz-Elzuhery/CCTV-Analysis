@@ -33,6 +33,7 @@ class PersonDetector:
         self._device = device
 
     def detect(self, frame: np.ndarray) -> list[Detection]:
+        """Detect people in a single frame without assigning cross-frame track IDs."""
         result = self._model.predict(
             source=frame,
             classes=[PERSON_CLASS_ID],
@@ -46,8 +47,8 @@ class PersonDetector:
             return []
 
         return [
-            Detection(BoundingBox(*xyxy), confidence)
-            for xyxy, confidence in zip(
+            Detection(BoundingBox(*box_coords), confidence)
+            for box_coords, confidence in zip(
                 result.boxes.xyxy.cpu().tolist(),
                 result.boxes.conf.cpu().tolist(),
             )

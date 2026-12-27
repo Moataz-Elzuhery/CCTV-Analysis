@@ -11,6 +11,8 @@ from src.video_reader import VideoInfo
 
 
 class VideoWriter:
+    """Context manager that encodes frames into an MP4 file using the `mp4v` codec."""
+
     def __init__(self, output_path: Path, info: VideoInfo) -> None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         self._writer = cv2.VideoWriter(

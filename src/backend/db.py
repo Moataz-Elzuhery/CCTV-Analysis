@@ -39,6 +39,8 @@ class Base(DeclarativeBase):
 
 
 class OccupancyRecord(Base):
+    """Per-second zone occupancy snapshot; unique on `(camera, timestamp)` for idempotent ingest."""
+
     __tablename__ = "occupancy_samples"
     __table_args__ = (UniqueConstraint("camera", "timestamp", name="uq_occupancy_cam_ts"),)
 
@@ -54,6 +56,8 @@ class OccupancyRecord(Base):
 
 
 class ZoneEventRecord(Base):
+    """Zone occupancy change event; unique per `(camera, timestamp, zone, frame_index)` for idempotent ingest."""
+
     __tablename__ = "zone_events"
     __table_args__ = (
         UniqueConstraint("camera", "timestamp", "zone", "frame_index", name="uq_event_cam_ts_zone"),
@@ -69,6 +73,8 @@ class ZoneEventRecord(Base):
 
 
 class DwellVisitRecord(Base):
+    """Completed customer visit duration in a zone; unique per `(camera, zone, track_id, entered_at)` for idempotent ingest."""
+
     __tablename__ = "dwell_visits"
     __table_args__ = (
         UniqueConstraint("camera", "zone", "track_id", "entered_at", name="uq_dwell_visit"),
@@ -86,6 +92,8 @@ class DwellVisitRecord(Base):
 
 
 class LineCrossingRecord(Base):
+    """Entry/exit line crossing event; unique per `(camera, timestamp, track_id, direction)` for idempotent ingest."""
+
     __tablename__ = "line_crossings"
     __table_args__ = (
         UniqueConstraint(
@@ -103,6 +111,8 @@ class LineCrossingRecord(Base):
 
 
 class OperationalIssueRecord(Base):
+    """Detected operational/service/PPE issue routed to a department; unique per `(camera, issue_type, started_at)` for idempotent ingest."""
+
     __tablename__ = "operational_issues"
     __table_args__ = (
         UniqueConstraint("camera", "issue_type", "started_at", name="uq_issue_cam_type_start"),
@@ -120,6 +130,8 @@ class OperationalIssueRecord(Base):
 
 
 class DashboardUser(Base):
+    """Dashboard account scoped to a department (`all`, `operations`, `customer_service`, `food_safety`)."""
+
     __tablename__ = "dashboard_users"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
