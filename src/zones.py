@@ -9,15 +9,20 @@ from src.schemas import Point, TrackedPerson, ZoneCountEvent
 
 def point_in_polygon(point: Point, polygon: tuple[Point, ...]) -> bool:
     """Ray-casting test: True if `point` lies inside `polygon`."""
-    px, py = point
-    inside = False
-    j = len(polygon) - 1
-    for i, (xi, yi) in enumerate(polygon):
-        xj, yj = polygon[j]
-        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi) + xi):
-            inside = not inside
-        j = i
-    return inside
+    point_x, point_y = point
+    is_inside = False
+    previous_index = len(polygon) - 1
+    for current_index, (current_x, current_y) in enumerate(polygon):
+        previous_x, previous_y = polygon[previous_index]
+        edge_crosses_ray = (current_y > point_y) != (previous_y > point_y)
+        if edge_crosses_ray:
+            intersection_x = (previous_x - current_x) * (point_y - current_y) / (
+                previous_y - current_y
+            ) + current_x
+            if point_x < intersection_x:
+                is_inside = not is_inside
+        previous_index = current_index
+    return is_inside
 
 
 @dataclass(frozen=True)
@@ -58,17 +63,19 @@ class ZoneCounter:
         people_by_zone: dict[str, list[TrackedPerson]] = {}
         events: list[ZoneCountEvent] = []
 
-        for name, polygon in self._zones.items():
-            inside = [p for p in people if point_in_polygon(p.box.bottom_center, polygon)]
-            people_by_zone[name] = inside
+        for zone_name, polygon in self._zones.items():
+            people_inside = [
+                person for person in people if point_in_polygon(person.box.bottom_center, polygon)
+            ]
+            people_by_zone[zone_name] = people_inside
             if self._track_unique_ids:
-                self.unique_track_ids[name].update(p.track_id for p in inside)
+                self.unique_track_ids[zone_name].update(person.track_id for person in people_inside)
 
-            count = len(inside)
-            if count != self.current_counts[name]:
-                self.current_counts[name] = count
-                events.append(ZoneCountEvent(frame_index, name, count))
-            if count > self.peak_counts[name]:
-                self.peak_counts[name] = count
+            zone_count = len(people_inside)
+            if zone_count != self.current_counts[zone_name]:
+                self.current_counts[zone_name] = zone_count
+                events.append(ZoneCountEvent(frame_index, zone_name, zone_count))
+            if zone_count > self.peak_counts[zone_name]:
+                self.peak_counts[zone_name] = zone_count
 
         return ZoneUpdate(people_by_zone=people_by_zone, events=events)

@@ -38,21 +38,21 @@ def crop_person(
     min_height: int = 48,
 ) -> np.ndarray | None:
     """Return a padded crop of `box`, or None if the box is too small."""
-    frame_h, frame_w = frame.shape[:2]
-    bw = box.x2 - box.x1
-    bh = box.y2 - box.y1
-    if bw < min_width or bh < min_height:
+    frame_height, frame_width = frame.shape[:2]
+    box_width = box.x2 - box.x1
+    box_height = box.y2 - box.y1
+    if box_width < min_width or box_height < min_height:
         return None
 
-    pad_x = bw * padding
-    pad_y = bh * padding
-    x1 = max(0, int(box.x1 - pad_x))
-    y1 = max(0, int(box.y1 - pad_y))
-    x2 = min(frame_w, int(box.x2 + pad_x))
-    y2 = min(frame_h, int(box.y2 + pad_y))
-    if x2 <= x1 or y2 <= y1:
+    padding_x = box_width * padding
+    padding_y = box_height * padding
+    crop_left = max(0, int(box.x1 - padding_x))
+    crop_top = max(0, int(box.y1 - padding_y))
+    crop_right = min(frame_width, int(box.x2 + padding_x))
+    crop_bottom = min(frame_height, int(box.y2 + padding_y))
+    if crop_right <= crop_left or crop_bottom <= crop_top:
         return None
-    return frame[y1:y2, x1:x2]
+    return frame[crop_top:crop_bottom, crop_left:crop_right]
 
 
 def extract_crops(

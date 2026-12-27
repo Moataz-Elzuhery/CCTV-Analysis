@@ -41,23 +41,23 @@ CROP_X_END = 0.80
 
 def white_uniform_ratio(frame: np.ndarray, box: BoundingBox) -> float:
     """Fraction of pixels in the person's upper body that look white/off-white."""
-    frame_h, frame_w = frame.shape[:2]
-    bw = box.x2 - box.x1
-    bh = box.y2 - box.y1
-    if bw <= 2 or bh <= 2:
+    frame_height, frame_width = frame.shape[:2]
+    box_width = box.x2 - box.x1
+    box_height = box.y2 - box.y1
+    if box_width <= 2 or box_height <= 2:
         return 0.0
 
-    x1 = max(0, int(box.x1 + bw * CROP_X_START))
-    x2 = min(frame_w, int(box.x1 + bw * CROP_X_END))
-    y1 = max(0, int(box.y1 + bh * CROP_Y_START))
-    y2 = min(frame_h, int(box.y1 + bh * CROP_Y_END))
-    if x2 <= x1 or y2 <= y1:
+    crop_left = max(0, int(box.x1 + box_width * CROP_X_START))
+    crop_right = min(frame_width, int(box.x1 + box_width * CROP_X_END))
+    crop_top = max(0, int(box.y1 + box_height * CROP_Y_START))
+    crop_bottom = min(frame_height, int(box.y1 + box_height * CROP_Y_END))
+    if crop_right <= crop_left or crop_bottom <= crop_top:
         return 0.0
 
-    crop = frame[y1:y2, x1:x2]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    saturation = hsv[:, :, 1]
-    value = hsv[:, :, 2]
+    upper_body_crop = frame[crop_top:crop_bottom, crop_left:crop_right]
+    hsv_crop = cv2.cvtColor(upper_body_crop, cv2.COLOR_BGR2HSV)
+    saturation = hsv_crop[:, :, 1]
+    value = hsv_crop[:, :, 2]
     white_mask = (saturation <= MAX_WHITE_SATURATION) & (value >= MIN_WHITE_VALUE)
     return float(np.mean(white_mask))
 
@@ -139,17 +139,17 @@ class UniformStaffClassifier:
 
 
 def _crop_with_padding(frame: np.ndarray, box: BoundingBox, padding: float = 0.05) -> np.ndarray | None:
-    frame_h, frame_w = frame.shape[:2]
-    bw, bh = box.x2 - box.x1, box.y2 - box.y1
-    if bw <= 2 or bh <= 2:
+    frame_height, frame_width = frame.shape[:2]
+    box_width, box_height = box.x2 - box.x1, box.y2 - box.y1
+    if box_width <= 2 or box_height <= 2:
         return None
-    x1 = max(0, int(box.x1 - bw * padding))
-    y1 = max(0, int(box.y1 - bh * padding))
-    x2 = min(frame_w, int(box.x2 + bw * padding))
-    y2 = min(frame_h, int(box.y2 + bh * padding))
-    if x2 <= x1 or y2 <= y1:
+    crop_left = max(0, int(box.x1 - box_width * padding))
+    crop_top = max(0, int(box.y1 - box_height * padding))
+    crop_right = min(frame_width, int(box.x2 + box_width * padding))
+    crop_bottom = min(frame_height, int(box.y2 + box_height * padding))
+    if crop_right <= crop_left or crop_bottom <= crop_top:
         return None
-    return frame[y1:y2, x1:x2]
+    return frame[crop_top:crop_bottom, crop_left:crop_right]
 
 
 class ModelStaffClassifier:
@@ -170,10 +170,16 @@ class ModelStaffClassifier:
         staff_zones: dict[str, tuple[Point, ...]] | None = None,
         staff_zone_confirm_frames: int = 3,
     ) -> None:
-        names = {int(k): str(v).lower() for k, v in (getattr(model, "names", {}) or {}).items()}
-        staff_indices = [k for k, v in names.items() if v == "staff"]
+        raw_names = getattr(model, "names", {}) or {}
+        class_names = {
+            int(class_id): str(class_name).lower()
+            for class_id, class_name in raw_names.items()
+        }
+        staff_indices = [
+            class_id for class_id, class_name in class_names.items() if class_name == "staff"
+        ]
         if not staff_indices:
-            raise ValueError(f"Classifier model must have a 'staff' class; got {names}")
+            raise ValueError(f"Classifier model must have a 'staff' class; got {class_names}")
 
         self._model = model
         self._staff_idx = staff_indices[0]
