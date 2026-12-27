@@ -9,6 +9,8 @@ Workflow:
        python -m tools.train_ppe --data configs/ppe_dataset.yaml --out models/ppe.pt
   4) Enable in .env:
        PPE_MODEL_PATH=models/ppe.pt
+
+       PPE اختصار لـ Personal Protective Equipment — بالعربي: معدات الحماية والوقاية الشخصية (زي القفازات والكمامة وغطاء الشعر).
 """
 
 from __future__ import annotations

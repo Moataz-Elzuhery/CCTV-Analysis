@@ -1,4 +1,7 @@
-"""Unit tests for PPEChecker (gloves, mask, hair_cover food-safety compliance)."""
+"""
+Unit tests for PPEChecker (gloves, mask, hair_cover food-safety compliance).
+PPE اختصار لـ Personal Protective Equipment — بالعربي: معدات الحماية والوقاية الشخصية (زي القفازات والكمامة وغطاء الشعر).
+"""
 
 import numpy as np
 

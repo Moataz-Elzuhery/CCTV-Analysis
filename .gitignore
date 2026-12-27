@@ -19,6 +19,8 @@ data/processed/*
 data/output/*
 data/dataset/
 data/crops*/
+data/ppe_raw/
+data/ppe_dataset/
 data/eval/**/*.jpg
 data/eval/**/*.png
 !**/.gitkeep
