@@ -10,12 +10,17 @@ Point = tuple[float, float]
 
 @dataclass(frozen=True)
 class BoundingBox:
-    """Axis-aligned box in pixel coordinates (top-left origin)."""
+    """Axis-aligned box in pixel coordinates (top-left origin).
 
-    x1: float
-    y1: float
-    x2: float
-    y2: float
+    Uses standard YOLO/OpenCV naming:
+      * (x1, y1) = top-left corner (left, top)
+      * (x2, y2) = bottom-right corner (right, bottom)
+    """
+
+    x1: float  # left edge in pixels
+    y1: float  # top edge in pixels
+    x2: float  # right edge in pixels
+    y2: float  # bottom edge in pixels
 
     @property
     def bottom_center(self) -> Point:
