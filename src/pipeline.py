@@ -42,7 +42,14 @@ from src.staff_classifier import StaffClassifier, UniformStaffClassifier
 from src.track_filter import TrackConfirmer
 from src.video_reader import VideoReader
 from src.video_writer import VideoWriter
-from src.visualizer import BLUE, draw_entry_line, draw_people, draw_zone_counters, draw_zones
+from src.visualizer import (
+    BLUE,
+    draw_entry_line,
+    draw_people,
+    draw_ppe_overlays,
+    draw_zone_counters,
+    draw_zones,
+)
 from src.zones import ZoneCounter
 
 logger = logging.getLogger(__name__)
@@ -329,6 +336,8 @@ def run_pipeline(
                             draw_people(
                                 frame, confirmed, in_zone_ids=in_zone_ids, staff_ids=staff_ids
                             )
+                            if ppe_checker is not None:
+                                draw_ppe_overlays(frame, staff, ppe_checker.last_statuses)
                             draw_zone_counters(
                                 frame,
                                 counter.current_counts,
