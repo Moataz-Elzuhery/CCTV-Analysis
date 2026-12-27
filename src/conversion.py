@@ -63,47 +63,47 @@ class NoPurchaseTracker:
         customers_at_checkout: list[TrackedPerson],
         time_s: float,
     ) -> None:
-        store_ids = {p.track_id for p in customers_in_store}
-        checkout_ids = {p.track_id for p in customers_at_checkout}
+        store_track_ids = {person.track_id for person in customers_in_store}
+        checkout_track_ids = {person.track_id for person in customers_at_checkout}
 
-        for tid in store_ids | checkout_ids:
-            state = self._active.get(tid)
-            if state is None:
-                state = _VisitState(first_time_s=time_s, last_time_s=time_s)
-                self._active[tid] = state
+        for track_id in store_track_ids | checkout_track_ids:
+            visit_state = self._active.get(track_id)
+            if visit_state is None:
+                visit_state = _VisitState(first_time_s=time_s, last_time_s=time_s)
+                self._active[track_id] = visit_state
             else:
-                state.last_time_s = time_s
+                visit_state.last_time_s = time_s
 
-            if tid in checkout_ids:
-                if state.checkout_last_s is not None:
-                    gap = max(0.0, time_s - state.checkout_last_s)
-                    if gap <= self._exit_grace_s:
-                        state.checkout_total_s += gap
-                state.checkout_last_s = time_s
-                if state.checkout_first_s is None:
-                    state.checkout_first_s = time_s
-                if state.checkout_total_s >= self._checkout_min_s:
-                    state.visited_checkout = True
+            if track_id in checkout_track_ids:
+                if visit_state.checkout_last_s is not None:
+                    elapsed_seconds = max(0.0, time_s - visit_state.checkout_last_s)
+                    if elapsed_seconds <= self._exit_grace_s:
+                        visit_state.checkout_total_s += elapsed_seconds
+                visit_state.checkout_last_s = time_s
+                if visit_state.checkout_first_s is None:
+                    visit_state.checkout_first_s = time_s
+                if visit_state.checkout_total_s >= self._checkout_min_s:
+                    visit_state.visited_checkout = True
 
-        expired = [
-            tid
-            for tid, state in self._active.items()
-            if tid not in store_ids
-            and tid not in checkout_ids
-            and (time_s - state.last_time_s) > self._exit_grace_s
+        expired_track_ids = [
+            track_id
+            for track_id, visit_state in self._active.items()
+            if track_id not in store_track_ids
+            and track_id not in checkout_track_ids
+            and (time_s - visit_state.last_time_s) > self._exit_grace_s
         ]
-        self._close(expired)
+        self._close(expired_track_ids)
 
     def flush(self) -> None:
         self._close(list(self._active.keys()))
 
     def _close(self, track_ids: list[int]) -> None:
-        for tid in track_ids:
-            state = self._active.pop(tid)
-            duration_s = state.last_time_s - state.first_time_s
-            if duration_s < self._min_visit_s:
+        for track_id in track_ids:
+            visit_state = self._active.pop(track_id)
+            duration_seconds = visit_state.last_time_s - visit_state.first_time_s
+            if duration_seconds < self._min_visit_s:
                 continue
-            if state.visited_checkout:
+            if visit_state.visited_checkout:
                 self.converted_visits += 1
             else:
                 self.no_purchase_visits += 1

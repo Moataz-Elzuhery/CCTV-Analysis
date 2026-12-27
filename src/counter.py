@@ -59,13 +59,15 @@ class LineCounter:
 
     def _side_of(self, point: Point) -> int:
         """+1 / -1 for the two sides of the line, 0 if within the dead-band."""
-        (sx, sy), (ex, ey) = self._start, self._end
-        px, py = point
-        cross = (ex - sx) * (py - sy) - (ey - sy) * (px - sx)
-        distance = cross / self._length  # signed distance in pixels
-        if abs(distance) <= self._margin_px:
+        (start_x, start_y), (end_x, end_y) = self._start, self._end
+        point_x, point_y = point
+        cross_product = (end_x - start_x) * (point_y - start_y) - (end_y - start_y) * (
+            point_x - start_x
+        )
+        signed_distance = cross_product / self._length  # signed distance in pixels
+        if abs(signed_distance) <= self._margin_px:
             return 0
-        return 1 if distance > 0 else -1
+        return 1 if signed_distance > 0 else -1
 
     def _register(self, direction: Direction) -> None:
         if direction is Direction.ENTRY:
@@ -75,7 +77,10 @@ class LineCounter:
 
     def _forget_stale(self, frame_index: int) -> None:
         cutoff = frame_index - STALE_TRACK_FRAMES
-        stale_ids = [tid for tid, seen in self._last_seen.items() if seen < cutoff]
-        for track_id in stale_ids:
+        stale_track_ids = [
+            track_id for track_id, last_seen_frame in self._last_seen.items()
+            if last_seen_frame < cutoff
+        ]
+        for track_id in stale_track_ids:
             del self._last_seen[track_id]
             self._last_side.pop(track_id, None)

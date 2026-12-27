@@ -26,11 +26,11 @@ CLASSES = ("customer", "staff")
 
 def format_yolo_label(class_id: int, box: BoundingBox, width: int, height: int) -> str:
     """Convert pixel `BoundingBox` to a normalized YOLO label line."""
-    xc = ((box.x1 + box.x2) / 2.0) / width
-    yc = ((box.y1 + box.y2) / 2.0) / height
-    bw = (box.x2 - box.x1) / width
-    bh = (box.y2 - box.y1) / height
-    return f"{class_id} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}"
+    center_x = ((box.x1 + box.x2) / 2.0) / width
+    center_y = ((box.y1 + box.y2) / 2.0) / height
+    norm_width = (box.x2 - box.x1) / width
+    norm_height = (box.y2 - box.y1) / height
+    return f"{class_id} {center_x:.6f} {center_y:.6f} {norm_width:.6f} {norm_height:.6f}"
 
 
 def extract_frames(
@@ -41,6 +41,7 @@ def extract_frames(
     prelabel: bool = False,
     settings: Settings | None = None,
 ) -> int:
+    """Sample frames from `video_source` every `every_seconds`, optionally writing YOLO pre-labels."""
     images_dir = output_dir / "images"
     labels_dir = output_dir / "labels"
     images_dir.mkdir(parents=True, exist_ok=True)

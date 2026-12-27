@@ -1,0 +1,19 @@
+# Remas Land Staff PPE Dataset Template (Roboflow / LabelImg YOLOv8 format)
+# Put labeled images & labels under data/ppe_dataset/:
+#   data/ppe_dataset/images/{train,val}/
+#   data/ppe_dataset/labels/{train,val}/
+#
+# Use EXPLICIT negative classes (no_mask, no_gloves, no_hair_cover) so a chef
+# facing away from the camera is NOT falsely flagged as missing a mask.
+
+path: data/ppe_dataset
+train: images/train
+val: images/val
+
+names:
+  0: gloves
+  1: no_gloves
+  2: mask
+  3: no_mask
+  4: hair_cover
+  5: no_hair_cover

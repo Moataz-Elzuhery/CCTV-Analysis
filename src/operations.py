@@ -54,11 +54,13 @@ class OperationsMonitor:
         time_s: float,
         timestamp: str,
     ) -> list[OperationalIssue]:
+        """Evaluate cashier coverage and queue length for the current frame."""
         issues: list[OperationalIssue] = []
 
         if self._cashier_zone is not None:
             cashier_present = any(
-                point_in_polygon(p.box.bottom_center, self._cashier_zone) for p in staff
+                point_in_polygon(staff_member.box.bottom_center, self._cashier_zone)
+                for staff_member in staff
             )
             if not cashier_present:
                 if self._absence_span is None:
@@ -112,6 +114,7 @@ class OperationsMonitor:
         return issues
 
     def _close_absence(self) -> OperationalIssue | None:
+        """Close the cashier-absence span, escalating to `cashier_absent_with_queue` if `peak_queue > 0`."""
         span = self._absence_span
         self._absence_span = None
         if span is None:
@@ -141,6 +144,7 @@ class OperationsMonitor:
         )
 
     def _close_queue(self) -> OperationalIssue | None:
+        """Close the queue-congestion span, marking severity `critical` when peak >= 2 * threshold."""
         span = self._queue_span
         self._queue_span = None
         if span is None:

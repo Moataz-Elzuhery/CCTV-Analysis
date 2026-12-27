@@ -35,10 +35,10 @@ class HeatmapAccumulator:
 
     def update(self, people: list[TrackedPerson]) -> None:
         for person in people:
-            fx, fy = person.box.bottom_center
-            gx = int(np.clip((fx / self._frame_w) * self._grid_w, 0, self._grid_w - 1))
-            gy = int(np.clip((fy / self._frame_h) * self._grid_h, 0, self._grid_h - 1))
-            self._grid[gy, gx] += 1.0
+            foot_x, foot_y = person.box.bottom_center
+            grid_x = int(np.clip((foot_x / self._frame_w) * self._grid_w, 0, self._grid_w - 1))
+            grid_y = int(np.clip((foot_y / self._frame_h) * self._grid_h, 0, self._grid_h - 1))
+            self._grid[grid_y, grid_x] += 1.0
             self.samples += 1
 
     def render(
@@ -48,7 +48,7 @@ class HeatmapAccumulator:
         alpha: float = 0.55,
     ) -> np.ndarray:
         """Return a BGR heatmap image (blended over `background` when provided)."""
-        out_w, out_h = (
+        output_width, output_height = (
             (background.shape[1], background.shape[0])
             if background is not None
             else (self._frame_w, self._frame_h)
@@ -56,18 +56,23 @@ class HeatmapAccumulator:
         if self._grid.max() <= 0:
             if background is not None:
                 return background.copy()
-            return np.zeros((out_h, out_w, 3), dtype=np.uint8)
+            return np.zeros((output_height, output_width, 3), dtype=np.uint8)
 
-        blurred = cv2.GaussianBlur(self._grid, (0, 0), sigmaX=3.0, sigmaY=3.0)
-        norm = cv2.normalize(blurred, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-        resized = cv2.resize(norm, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-        colored = cv2.applyColorMap(resized, cv2.COLORMAP_JET)
+        blurred_grid = cv2.GaussianBlur(self._grid, (0, 0), sigmaX=3.0, sigmaY=3.0)
+        normalized_grid = cv2.normalize(blurred_grid, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        resized_heatmap = cv2.resize(
+            normalized_grid, (output_width, output_height), interpolation=cv2.INTER_LINEAR
+        )
+        colored_heatmap = cv2.applyColorMap(resized_heatmap, cv2.COLORMAP_JET)
 
         if background is None:
-            return colored
+            return colored_heatmap
 
-        mask = (resized > 15).astype(np.float32)[:, :, None] * alpha
-        blended = background.astype(np.float32) * (1.0 - mask) + colored.astype(np.float32) * mask
+        blend_mask = (resized_heatmap > 15).astype(np.float32)[:, :, None] * alpha
+        blended = (
+            background.astype(np.float32) * (1.0 - blend_mask)
+            + colored_heatmap.astype(np.float32) * blend_mask
+        )
         return np.clip(blended, 0, 255).astype(np.uint8)
 
     def save(self, output_path: Path, background: np.ndarray | None = None) -> Path:

@@ -37,12 +37,20 @@ class PersonTracker:
         self._iou = iou
 
         names = getattr(model, "names", {}) or {}
-        self._class_names: dict[int, str] = {int(k): str(v).lower() for k, v in names.items()}
+        self._class_names: dict[int, str] = {
+            int(class_id): str(class_name).lower()
+            for class_id, class_name in names.items()
+        }
         self._custom_roles = "staff" in self._class_names.values()
         if self._custom_roles:
             logger.info("Custom staff/customer model detected: %s", self._class_names)
 
     def track(self, frame: np.ndarray) -> list[TrackedPerson]:
+        """Track people across frames using `persist=True` to preserve IDs.
+
+        Uses COCO class `person` (index 0) by default, or keeps custom
+        `staff` / `customer` roles directly when loaded from a custom model.
+        """
         track_kwargs = {
             "source": frame,
             "persist": True,  # keep tracker state between frames
@@ -61,23 +69,25 @@ class PersonTracker:
         if boxes is None or boxes.id is None:  # nobody confirmed this frame
             return []
 
-        ids = boxes.id.int().cpu().tolist()
-        xyxys = boxes.xyxy.cpu().tolist()
-        confs = boxes.conf.cpu().tolist()
+        track_ids = boxes.id.int().cpu().tolist()
+        boxes_xyxy = boxes.xyxy.cpu().tolist()
+        confidences = boxes.conf.cpu().tolist()
 
         if self._custom_roles and boxes.cls is not None:
-            cls_ids = boxes.cls.int().cpu().tolist()
+            class_ids = boxes.cls.int().cpu().tolist()
             return [
                 TrackedPerson(
                     track_id,
-                    BoundingBox(*xyxy),
+                    BoundingBox(*box_coords),
                     confidence,
-                    role="staff" if self._class_names.get(cls_id) == "staff" else "customer",
+                    role="staff" if self._class_names.get(class_id) == "staff" else "customer",
                 )
-                for track_id, xyxy, confidence, cls_id in zip(ids, xyxys, confs, cls_ids)
+                for track_id, box_coords, confidence, class_id in zip(
+                    track_ids, boxes_xyxy, confidences, class_ids
+                )
             ]
 
         return [
-            TrackedPerson(track_id, BoundingBox(*xyxy), confidence)
-            for track_id, xyxy, confidence in zip(ids, xyxys, confs)
+            TrackedPerson(track_id, BoundingBox(*box_coords), confidence)
+            for track_id, box_coords, confidence in zip(track_ids, boxes_xyxy, confidences)
         ]

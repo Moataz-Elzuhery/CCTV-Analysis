@@ -44,6 +44,7 @@ def load_frame(source: str, frame_number: int = 0) -> np.ndarray:
 
 
 def to_fractions(points_px: list[tuple[int, int]], width: int, height: int) -> list[tuple[float, float]]:
+    """Convert pixel coordinates `(x, y)` into resolution-independent fractions (0.0-1.0)."""
     return [(round(x / width, 4), round(y / height, 4)) for x, y in points_px]
 
 
@@ -62,6 +63,7 @@ class PointPicker:
         return self._max_points is not None and len(self.points_px) >= self._max_points
 
     def click(self, display_x: int, display_y: int) -> None:
+        """Map a click on the shrunk preview window back to original frame pixel coordinates."""
         if not self.is_full:
             self.points_px.append((round(display_x / self.scale), round(display_y / self.scale)))
 
@@ -70,6 +72,7 @@ class PointPicker:
             self.points_px.pop()
 
     def render(self) -> np.ndarray:
+        """Return a preview-sized copy of the frame with picked points and connecting lines."""
         size = (round(self.width * self.scale), round(self.height * self.scale))
         image = cv2.resize(self._frame, size)
         shown = [(round(x * self.scale), round(y * self.scale)) for x, y in self.points_px]

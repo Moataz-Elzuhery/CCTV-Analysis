@@ -78,6 +78,7 @@ class DwellTracker:
                     visit.exited_at = timestamp
                     visit.exit_time_s = time_s
 
+                # Mark visit as confirmed live once elapsed time reaches min_dwell_s (avoid double counting).
                 if not visit.counted and (visit.exit_time_s - visit.enter_time_s) >= self._min_dwell_s:
                     visit.counted = True
                     self._zone_totals[zone] = self._zone_totals.get(zone, 0) + 1
@@ -94,6 +95,7 @@ class DwellTracker:
         return self._close_keys(list(self._active.keys()))
 
     def _close_keys(self, keys: list[tuple[str, int]]) -> list[DwellRecord]:
+        """Remove the given active visits, emit those lasting >= min_dwell_s, and update stats."""
         completed: list[DwellRecord] = []
         for key in keys:
             visit = self._active.pop(key)

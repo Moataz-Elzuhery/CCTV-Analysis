@@ -42,7 +42,14 @@ from src.staff_classifier import StaffClassifier, UniformStaffClassifier
 from src.track_filter import TrackConfirmer
 from src.video_reader import VideoReader
 from src.video_writer import VideoWriter
-from src.visualizer import BLUE, draw_entry_line, draw_people, draw_zone_counters, draw_zones
+from src.visualizer import (
+    BLUE,
+    draw_entry_line,
+    draw_people,
+    draw_ppe_overlays,
+    draw_zone_counters,
+    draw_zones,
+)
 from src.zones import ZoneCounter
 
 logger = logging.getLogger(__name__)
@@ -242,8 +249,11 @@ def run_pipeline(
                         step_index = summary.frames_processed
                         if heatmap is not None and heatmap_bg is None:
                             heatmap_bg = frame.copy()
+                        # 1. Track & confirm
                         confirmed = confirmer.filter(tracker.track(frame), step_index)
+                        # 2. Classify staff vs customers
                         customers, staff = _split_roles(frame, confirmed, classifier, step_index)
+                        # 3. Update zones, dwell, operations, PPE, heatmap
                         update = counter.update(customers, frame_index)
 
                         if heatmap is not None:
@@ -303,6 +313,7 @@ def run_pipeline(
                         if len(staff) > summary.peak_staff:
                             summary.peak_staff = len(staff)
 
+                        # 4. Stream per-second snapshot & draw overlays
                         current_sec = int(time_s)
                         if current_sec > last_sampled_sec:
                             last_sampled_sec = current_sec
@@ -329,6 +340,8 @@ def run_pipeline(
                             draw_people(
                                 frame, confirmed, in_zone_ids=in_zone_ids, staff_ids=staff_ids
                             )
+                            if ppe_checker is not None:
+                                draw_ppe_overlays(frame, staff, ppe_checker.last_statuses)
                             draw_zone_counters(
                                 frame,
                                 counter.current_counts,
