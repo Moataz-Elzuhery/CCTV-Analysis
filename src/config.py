@@ -81,6 +81,12 @@ class Settings:
     # Optional trained PPE detection model (gloves, mask, hair_cover). When set,
     # violations are emitted to *.issues.csv under department="food_safety".
     ppe_model_path: Path | None = None
+    ppe_confidence: float = 0.35
+    # Seconds an item must remain unseen/missing before confirming a violation.
+    ppe_violation_after_s: float = 10.0
+    # Occlusion grace: once an item is seen on a staff member, ignore temporary
+    # disappearance (turning away / counter occlusion) for this many seconds.
+    ppe_seen_grace_s: float = 20.0
 
     # Optional per-camera JSON config (see configs/cameras/cam04.json).
     branch_name: str = "default"
@@ -273,6 +279,9 @@ _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "STAFF_WHITE_THRESHOLD": ("staff_white_threshold", float),
     "STAFF_CLASSIFIER_PATH": ("staff_classifier_path", _as_path),
     "PPE_MODEL_PATH": ("ppe_model_path", _as_path),
+    "PPE_CONFIDENCE": ("ppe_confidence", float),
+    "PPE_VIOLATION_AFTER_S": ("ppe_violation_after_s", float),
+    "PPE_SEEN_GRACE_S": ("ppe_seen_grace_s", float),
     "LOG_DIR": ("log_dir", _as_path),
     "RECONNECT_DELAY_S": ("reconnect_delay_s", float),
     "MAX_RECONNECT_ATTEMPTS": ("max_reconnect_attempts", int),

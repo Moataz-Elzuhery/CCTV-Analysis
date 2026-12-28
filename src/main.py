@@ -30,12 +30,12 @@ logger = logging.getLogger("remas")
 def parse_args(defaults: Settings) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Remas CCTV people tracking & counting")
     parser.add_argument(
-        "--branch", default=defaults.branch_name,
-        help="branch identifier for multi-branch analytics (e.g. mansoura, cairo_nasr_city)",
+        "--branch", default=None,
+        help="branch identifier for multi-branch analytics (overrides config/env when passed)",
     )
     parser.add_argument(
-        "--camera", default=defaults.camera_name,
-        help="camera identifier within the branch (e.g. cam04)",
+        "--camera", default=None,
+        help="camera identifier within the branch (overrides config/env when passed)",
     )
     parser.add_argument(
         "--camera-config", type=Path, default=defaults.camera_config,
@@ -117,11 +117,11 @@ def main() -> None:
     if args.camera_config is not None and args.camera_config != defaults.camera_config:
         settings = settings.with_camera_config(args.camera_config)
 
-    # Explicit CLI identity flags always override defaults and camera JSON metadata.
+    # Explicit CLI identity flags always override defaults, env, and camera JSON metadata.
     identity_updates: dict[str, str] = {}
-    if args.branch != defaults.branch_name:
+    if args.branch is not None:
         identity_updates["branch_name"] = args.branch
-    if args.camera != defaults.camera_name:
+    if args.camera is not None:
         identity_updates["camera_name"] = args.camera
     if identity_updates:
         settings = replace(settings, **identity_updates)
@@ -156,6 +156,9 @@ def main() -> None:
         ppe_checker = PPEChecker(
             model=load_yolo_model(settings.ppe_model_path),
             device=settings.device,
+            confidence=settings.ppe_confidence,
+            violation_after_s=settings.ppe_violation_after_s,
+            seen_grace_s=settings.ppe_seen_grace_s,
         )
 
     csv_path = settings.output_path.with_suffix(".events.csv")

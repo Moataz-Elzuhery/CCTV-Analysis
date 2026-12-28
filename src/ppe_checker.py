@@ -91,7 +91,16 @@ def _crop_person_with_origin(
 
 
 class PPEChecker:
-    """Checks each tracked staff member for required PPE and emits debounced issues."""
+    """Checks each tracked staff member for required PPE and emits debounced issues.
+
+    Occlusion forgiveness:
+    - Once an item (e.g. gloves/mask/hair_cover) is positively detected on a tracked
+      staff member, temporary disappearance caused by turning away or counter occlusion
+      is ignored for `seen_grace_s` seconds (unless an explicit negative class such as
+      `no_mask` is detected).
+    - A red violation overlay is only shown in `last_statuses` once a missing item has
+      remained missing for at least `violation_after_s` seconds.
+    """
 
     def __init__(
         self,
@@ -102,6 +111,7 @@ class PPEChecker:
         image_size: int = 320,
         required_items: tuple[str, ...] = REQUIRED_ITEMS,
         violation_after_s: float = 10.0,
+        seen_grace_s: float = 20.0,
     ) -> None:
         self._model = model
         self._device = device
@@ -109,6 +119,7 @@ class PPEChecker:
         self._image_size = image_size
         self._required_items = required_items
         self._violation_after_s = max(0.0, violation_after_s)
+        self._seen_grace_s = max(0.0, seen_grace_s)
 
         raw_names = getattr(model, "names", {}) or {}
         self._class_names: dict[int, str] = {
@@ -132,6 +143,8 @@ class PPEChecker:
 
         # Maps (track_id, item_name) -> currently open violation span
         self._open_violations: dict[tuple[int, str], _OpenViolation] = {}
+        # Maps (track_id, item_name) -> last time_s positively detected (occlusion grace)
+        self._last_seen_item: dict[tuple[int, str], float] = {}
         self.last_statuses: dict[int, StaffPPEStatus] = {}
         self.total_checks: int = 0
         self.compliant_checks: int = 0
@@ -148,8 +161,8 @@ class PPEChecker:
         result,
         crop_left: int = 0,
         crop_top: int = 0,
-    ) -> tuple[set[str], list[PPEDetection]]:
-        """Extract missing PPE item names and full-frame detection boxes from one prediction."""
+    ) -> tuple[set[str], set[str], list[PPEDetection]]:
+        """Extract positive items, explicit negative items, and full-frame detection boxes."""
         detected_boxes = getattr(result, "boxes", None)
         present_items: set[str] = set()
         explicitly_missing_items: set[str] = set()
@@ -194,14 +207,18 @@ class PPEChecker:
                         )
                     )
 
-        missing_items: set[str] = set()
-        for item_name in self._required_items:
-            if item_name in explicitly_missing_items:
-                missing_items.add(item_name)
-            elif item_name in self._items_with_positive_class and item_name not in present_items:
-                missing_items.add(item_name)
+        return present_items, explicitly_missing_items, detections
 
-        return missing_items, detections
+    def _prune_stale_memory(self, time_s: float) -> None:
+        """Keep `_last_seen_item` memory bounded on continuous 24/7 streams."""
+        retention_s = max(self._seen_grace_s * 3.0, 120.0)
+        expired_keys = [
+            key
+            for key, seen_time_s in self._last_seen_item.items()
+            if (time_s - seen_time_s) > retention_s
+        ]
+        for key in expired_keys:
+            del self._last_seen_item[key]
 
     def check(
         self,
@@ -212,6 +229,7 @@ class PPEChecker:
         timestamp: str,
     ) -> list[OperationalIssue]:
         """Run PPE detection on every staff crop and return newly closed violation issues."""
+        self._prune_stale_memory(time_s)
         if not staff:
             self.last_statuses = {}
             return []
@@ -241,35 +259,68 @@ class PPEChecker:
         latest_statuses: dict[int, StaffPPEStatus] = {}
 
         for (person, crop_left, crop_top), prediction in zip(crop_metadata, predictions):
-            missing_items, detections = self._parse_model_result(
+            present_items, explicitly_missing_items, detections = self._parse_model_result(
                 prediction,
                 crop_left=crop_left,
                 crop_top=crop_top,
             )
-            latest_statuses[person.track_id] = StaffPPEStatus(
-                track_id=person.track_id,
-                missing_items=tuple(sorted(missing_items)),
-                detections=tuple(detections),
-            )
+
+            # Update occlusion-grace memory for positively detected items, and clear it
+            # immediately if an explicit negative class (e.g. `no_mask`) is seen.
+            for item_name in present_items:
+                self._last_seen_item[(person.track_id, item_name)] = time_s
+            for item_name in explicitly_missing_items:
+                self._last_seen_item.pop((person.track_id, item_name), None)
+
+            missing_items: set[str] = set()
+            for item_name in self._required_items:
+                if item_name in explicitly_missing_items:
+                    missing_items.add(item_name)
+                elif item_name in self._items_with_positive_class and item_name not in present_items:
+                    last_seen_s = self._last_seen_item.get((person.track_id, item_name))
+                    is_within_grace = (
+                        last_seen_s is not None and (time_s - last_seen_s) <= self._seen_grace_s
+                    )
+                    if not is_within_grace:
+                        missing_items.add(item_name)
+
             self.total_checks += 1
             if not missing_items:
                 self.compliant_checks += 1
+                latest_statuses[person.track_id] = StaffPPEStatus(
+                    track_id=person.track_id,
+                    missing_items=(),
+                    detections=tuple(detections),
+                )
                 continue
 
-            for item_name in missing_items:
+            confirmed_missing: list[str] = []
+            for item_name in sorted(missing_items):
                 violation_key = (person.track_id, item_name)
                 active_violation_keys.add(violation_key)
                 open_span = self._open_violations.get(violation_key)
                 if open_span is None:
-                    self._open_violations[violation_key] = _OpenViolation(
+                    open_span = _OpenViolation(
                         started_at=timestamp,
                         last_seen_at=timestamp,
                         start_time_seconds=time_s,
                         last_seen_seconds=time_s,
                     )
+                    self._open_violations[violation_key] = open_span
                 else:
                     open_span.last_seen_at = timestamp
                     open_span.last_seen_seconds = time_s
+
+                # Only show the red violation overlay once debounced past `violation_after_s`.
+                elapsed_missing_s = time_s - open_span.start_time_seconds
+                if elapsed_missing_s >= self._violation_after_s:
+                    confirmed_missing.append(item_name)
+
+            latest_statuses[person.track_id] = StaffPPEStatus(
+                track_id=person.track_id,
+                missing_items=tuple(confirmed_missing),
+                detections=tuple(detections),
+            )
 
         self.last_statuses = latest_statuses
         resolved_keys = [

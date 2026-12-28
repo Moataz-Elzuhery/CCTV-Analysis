@@ -126,12 +126,17 @@ class LineCrossingRecord(Base):
 
 
 class OperationalIssueRecord(Base):
-    """Detected operational/service/PPE issue routed to a department; unique per `(branch, camera, issue_type, started_at)` for idempotent ingest."""
+    """Detected operational/service/PPE issue routed to a department; unique per `(branch, camera, issue_type, started_at, details)` for idempotent ingest."""
 
     __tablename__ = "operational_issues"
     __table_args__ = (
         UniqueConstraint(
-            "branch", "camera", "issue_type", "started_at", name="uq_issue_branch_cam_type_start"
+            "branch",
+            "camera",
+            "issue_type",
+            "started_at",
+            "details",
+            name="uq_issue_branch_cam_type_start_details",
         ),
     )
 

@@ -336,3 +336,46 @@ def test_multi_branch_ingest_and_api_filtering(tmp_path):
     with SessionLocal() as session:
         dup = ingest_csv_bundle(session, "cam01", cairo_c1, branch="cairo")
     assert dup.occupancy == 0
+
+
+def test_simultaneous_ppe_violations_with_distinct_details_are_both_stored(tmp_path):
+    db_url = f"sqlite:///{(tmp_path / 'sim_issues.db').as_posix()}"
+    out_dir = tmp_path / "mansoura" / "cam04"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    occ_csv = out_dir / "cam04.occupancy.csv"
+    pd.DataFrame(
+        [{"timestamp": "2026-12-28T10:00:00+02:00", "time_s": 0.0, "customers": 2, "staff": 2}]
+    ).to_csv(occ_csv, index=False)
+    issues_csv = out_dir / "cam04.issues.csv"
+    pd.DataFrame(
+        [
+            {
+                "issue_type": "ppe_violation",
+                "department": "food_safety",
+                "severity": "critical",
+                "started_at": "2026-12-28T10:00:00+02:00",
+                "ended_at": "2026-12-28T10:00:15+02:00",
+                "duration_s": 15.0,
+                "details": "Staff #1 missing mask for 15.0s",
+            },
+            {
+                "issue_type": "ppe_violation",
+                "department": "food_safety",
+                "severity": "warning",
+                "started_at": "2026-12-28T10:00:00+02:00",
+                "ended_at": "2026-12-28T10:00:15+02:00",
+                "duration_s": 15.0,
+                "details": "Staff #1 missing hair_cover for 15.0s",
+            },
+        ]
+    ).to_csv(issues_csv, index=False)
+
+    engine = create_db_engine(db_url)
+    init_db(engine)
+    SessionLocal = make_session_factory(engine)
+    with SessionLocal() as session:
+        first = ingest_csv_bundle(session, "cam04", occ_csv, branch="mansoura")
+        second = ingest_csv_bundle(session, "cam04", occ_csv, branch="mansoura")
+
+    assert first.issues == 2
+    assert second.issues == 0
