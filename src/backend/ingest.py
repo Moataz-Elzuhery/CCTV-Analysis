@@ -6,10 +6,13 @@ re-reading the entire file every time.
 
 Usage:
     # One-shot load:
-    python -m src.backend.ingest --camera cam04 --occupancy data/output/tracked_video.occupancy.csv
+    python -m src.backend.ingest --branch mansoura --camera cam04 --occupancy data/output/tracked_video.occupancy.csv
 
-    # Continuous background sync (every 5 seconds):
-    python -m src.backend.ingest --camera cam04 --occupancy data/output/cam04.occupancy.csv --watch --interval 5
+    # Continuous background sync for a single camera:
+    python -m src.backend.ingest --branch mansoura --camera cam04 --occupancy data/output/cam04.occupancy.csv --watch --interval 5
+
+    # Continuous sync for ALL cameras across ALL branches from a fleet manifest:
+    python -m src.backend.ingest --fleet configs/fleet.json --watch --interval 5
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from src.backend.db import (
     init_db,
     make_session_factory,
 )
+from src.fleet import CameraSpec, load_fleet_config
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +159,7 @@ def ingest_occupancy_csv(
     camera: str,
     csv_path: Path,
     *,
+    branch: str = "default",
     offsets: dict[str, dict[str, int]] | None = None,
 ) -> int:
     state = offsets if offsets is not None else {}
@@ -165,6 +170,7 @@ def ingest_occupancy_csv(
         return 0
     records = [
         OccupancyRecord(
+            branch=branch,
             camera=camera,
             timestamp=_to_utc_dt(r["timestamp"]),
             time_s=float(r.get("time_s") or 0.0),
@@ -187,6 +193,7 @@ def ingest_events_csv(
     camera: str,
     csv_path: Path,
     *,
+    branch: str = "default",
     offsets: dict[str, dict[str, int]] | None = None,
 ) -> int:
     state = offsets if offsets is not None else {}
@@ -197,6 +204,7 @@ def ingest_events_csv(
         return 0
     records = [
         ZoneEventRecord(
+            branch=branch,
             camera=camera,
             timestamp=_to_utc_dt(r["timestamp"]),
             frame_index=int(float(r.get("frame_index") or 0)),
@@ -217,6 +225,7 @@ def ingest_dwell_csv(
     camera: str,
     csv_path: Path,
     *,
+    branch: str = "default",
     offsets: dict[str, dict[str, int]] | None = None,
 ) -> int:
     state = offsets if offsets is not None else {}
@@ -227,6 +236,7 @@ def ingest_dwell_csv(
         return 0
     records = [
         DwellVisitRecord(
+            branch=branch,
             camera=camera,
             zone=str(r["zone"]),
             track_id=int(float(r["track_id"])),
@@ -249,6 +259,7 @@ def ingest_crossings_csv(
     camera: str,
     csv_path: Path,
     *,
+    branch: str = "default",
     offsets: dict[str, dict[str, int]] | None = None,
 ) -> int:
     state = offsets if offsets is not None else {}
@@ -259,6 +270,7 @@ def ingest_crossings_csv(
         return 0
     records = [
         LineCrossingRecord(
+            branch=branch,
             camera=camera,
             timestamp=_to_utc_dt(r["timestamp"]),
             frame_index=int(float(r.get("frame_index") or 0)),
@@ -279,6 +291,7 @@ def ingest_issues_csv(
     camera: str,
     csv_path: Path,
     *,
+    branch: str = "default",
     offsets: dict[str, dict[str, int]] | None = None,
 ) -> int:
     state = offsets if offsets is not None else {}
@@ -289,6 +302,7 @@ def ingest_issues_csv(
         return 0
     records = [
         OperationalIssueRecord(
+            branch=branch,
             camera=camera,
             issue_type=str(r["issue_type"]),
             department=str(r["department"]),
@@ -311,6 +325,7 @@ def ingest_csv_bundle(
     camera: str,
     occupancy_csv: Path,
     *,
+    branch: str = "default",
     events_csv: Path | None = None,
     dwell_csv: Path | None = None,
     crossings_csv: Path | None = None,
@@ -334,28 +349,70 @@ def ingest_csv_bundle(
 
     offsets = _load_offsets(state_path)
     stats = IngestStats(
-        occupancy=ingest_occupancy_csv(session, camera, occupancy_csv, offsets=offsets),
+        occupancy=ingest_occupancy_csv(session, camera, occupancy_csv, branch=branch, offsets=offsets),
         events=(
-            ingest_events_csv(session, camera, events_csv, offsets=offsets) if events_csv else 0
+            ingest_events_csv(session, camera, events_csv, branch=branch, offsets=offsets)
+            if events_csv
+            else 0
         ),
-        dwell=ingest_dwell_csv(session, camera, dwell_csv, offsets=offsets) if dwell_csv else 0,
+        dwell=(
+            ingest_dwell_csv(session, camera, dwell_csv, branch=branch, offsets=offsets)
+            if dwell_csv
+            else 0
+        ),
         crossings=(
-            ingest_crossings_csv(session, camera, crossings_csv, offsets=offsets)
+            ingest_crossings_csv(session, camera, crossings_csv, branch=branch, offsets=offsets)
             if crossings_csv
             else 0
         ),
         issues=(
-            ingest_issues_csv(session, camera, issues_csv, offsets=offsets) if issues_csv else 0
+            ingest_issues_csv(session, camera, issues_csv, branch=branch, offsets=offsets)
+            if issues_csv
+            else 0
         ),
     )
     _save_offsets(state_path, offsets)
     return stats
 
 
+def ingest_fleet(
+    session: Session,
+    specs: list[CameraSpec],
+    *,
+    state_path: Path | None = None,
+) -> dict[str, IngestStats]:
+    """Ingest CSV bundles for every camera across all branches in `specs`."""
+    results: dict[str, IngestStats] = {}
+    for spec in specs:
+        occupancy_csv = spec.occupancy_csv_path
+        if not occupancy_csv.is_file():
+            continue
+        camera_state_path = (
+            state_path
+            if state_path is not None
+            else occupancy_csv.with_name(f".{occupancy_csv.stem}.ingest_state.json")
+        )
+        results[spec.identifier] = ingest_csv_bundle(
+            session,
+            spec.name,
+            occupancy_csv,
+            branch=spec.branch,
+            state_path=camera_state_path,
+        )
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Load CCTV CSV outputs into PostgreSQL/SQLite")
+    parser.add_argument("--branch", default="default", help="branch identifier (default: default)")
     parser.add_argument("--camera", default="cam04", help="camera identifier (default: cam04)")
-    parser.add_argument("--occupancy", type=Path, required=True, help="path to *.occupancy.csv")
+    parser.add_argument(
+        "--fleet", type=Path, default=None, help="fleet JSON manifest to ingest all branches/cameras"
+    )
+    parser.add_argument(
+        "--branch-filter", default=None, help="optional branch filter when using --fleet"
+    )
+    parser.add_argument("--occupancy", type=Path, default=None, help="path to *.occupancy.csv")
     parser.add_argument("--events", type=Path, default=None)
     parser.add_argument("--dwell", type=Path, default=None)
     parser.add_argument("--crossings", type=Path, default=None)
@@ -374,9 +431,12 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    state_path = args.state_file or args.occupancy.with_name(
-        f".{args.occupancy.stem}.ingest_state.json"
-    )
+    if args.fleet is None and args.occupancy is None:
+        parser.error("Provide either --fleet <manifest.json> or --occupancy <file.occupancy.csv>")
+
+    state_path = args.state_file
+    if args.fleet is None and state_path is None and args.occupancy is not None:
+        state_path = args.occupancy.with_name(f".{args.occupancy.stem}.ingest_state.json")
 
     engine = create_db_engine(args.database_url)
     init_db(engine)
@@ -392,23 +452,44 @@ def main() -> None:
 
     while True:
         with SessionLocal() as session:
-            stats = ingest_csv_bundle(
-                session,
-                args.camera,
-                args.occupancy,
-                events_csv=args.events,
-                dwell_csv=args.dwell,
-                crossings_csv=args.crossings,
-                state_path=state_path,
-            )
-        total_new = stats.occupancy + stats.events + stats.dwell + stats.crossings + stats.issues
-        if total_new > 0 or not args.watch:
-            print(
-                f"Ingested ({args.camera}) -> occupancy={stats.occupancy} | "
-                f"events={stats.events} | dwell={stats.dwell} | crossings={stats.crossings} | "
-                f"issues={stats.issues}",
-                flush=True,
-            )
+            if args.fleet is not None:
+                specs = load_fleet_config(args.fleet, branch_filter=args.branch_filter)
+                fleet_stats = ingest_fleet(session, specs, state_path=state_path)
+                total_new = sum(
+                    s.occupancy + s.events + s.dwell + s.crossings + s.issues
+                    for s in fleet_stats.values()
+                )
+                if total_new > 0 or not args.watch:
+                    for cam_id, stats in fleet_stats.items():
+                        print(
+                            f"Ingested ({cam_id}) -> occupancy={stats.occupancy} | "
+                            f"events={stats.events} | dwell={stats.dwell} | "
+                            f"crossings={stats.crossings} | issues={stats.issues}",
+                            flush=True,
+                        )
+                    if not fleet_stats:
+                        print("No fleet occupancy CSV files found yet.", flush=True)
+            else:
+                stats = ingest_csv_bundle(
+                    session,
+                    args.camera,
+                    args.occupancy,
+                    branch=args.branch,
+                    events_csv=args.events,
+                    dwell_csv=args.dwell,
+                    crossings_csv=args.crossings,
+                    state_path=state_path,
+                )
+                total_new = (
+                    stats.occupancy + stats.events + stats.dwell + stats.crossings + stats.issues
+                )
+                if total_new > 0 or not args.watch:
+                    print(
+                        f"Ingested ({args.branch}/{args.camera}) -> occupancy={stats.occupancy} | "
+                        f"events={stats.events} | dwell={stats.dwell} | "
+                        f"crossings={stats.crossings} | issues={stats.issues}",
+                        flush=True,
+                    )
         if not args.watch or stop_event.wait(max(0.5, args.interval)):
             break
 

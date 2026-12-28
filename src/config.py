@@ -83,6 +83,8 @@ class Settings:
     ppe_model_path: Path | None = None
 
     # Optional per-camera JSON config (see configs/cameras/cam04.json).
+    branch_name: str = "default"
+    camera_name: str = "cam04"
     camera_config: Path | None = None
     # Named polygon zones (fractions of frame width/height so they work at any
     # resolution). People whose feet fall inside a zone are counted live.
@@ -118,9 +120,13 @@ class Settings:
         return settings
 
     def with_camera_config(self, config_path: Path) -> "Settings":
-        """Load per-camera polygons (`zones`, `staff_zones`, `queue_zone`, `entry_line`)."""
+        """Load per-camera identity and polygons (`branch`, `name`, `zones`, `staff_zones`, `queue_zone`, `entry_line`)."""
         data = load_camera_config(config_path)
         updates: dict[str, object] = {"camera_config": config_path}
+        if "branch_name" in data:
+            updates["branch_name"] = data["branch_name"]
+        if "camera_name" in data:
+            updates["camera_name"] = data["camera_name"]
         if "zones" in data:
             updates["zones"] = data["zones"]
         if "staff_zones" in data:
@@ -218,6 +224,10 @@ def load_camera_config(config_path: Path) -> dict[str, object]:
         raise ValueError(f"Camera config must be a JSON object: {config_path}")
 
     parsed: dict[str, object] = {}
+    if isinstance(raw.get("branch"), str) and raw["branch"].strip():
+        parsed["branch_name"] = raw["branch"].strip()
+    if isinstance(raw.get("name"), str) and raw["name"].strip():
+        parsed["camera_name"] = raw["name"].strip()
     if raw.get("zones") is not None:
         if not isinstance(raw["zones"], dict) or not raw["zones"]:
             raise ValueError("Camera config 'zones' must be a non-empty object")
@@ -247,6 +257,8 @@ def load_camera_config(config_path: Path) -> dict[str, object]:
 
 # environment variable -> (Settings field, converter)
 _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
+    "BRANCH_NAME": ("branch_name", str),
+    "CAMERA_NAME": ("camera_name", str),
     "CAMERA_CONFIG": ("camera_config", _as_path),
     "VIDEO_SOURCE": ("video_source", _as_video_source),
     "OUTPUT_PATH": ("output_path", _as_path),

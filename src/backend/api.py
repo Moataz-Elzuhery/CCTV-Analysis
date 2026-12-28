@@ -42,12 +42,17 @@ def _load_frames(
     session: Session,
     camera: str | None = None,
     *,
+    branch: str | None = None,
     days: int | None = 7,
     tz: str = DEFAULT_TZ,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     occ_stmt = select(OccupancyRecord).order_by(OccupancyRecord.timestamp)
     dwell_stmt = select(DwellVisitRecord).order_by(DwellVisitRecord.entered_at)
     cross_stmt = select(LineCrossingRecord).order_by(LineCrossingRecord.timestamp)
+    if branch:
+        occ_stmt = occ_stmt.where(OccupancyRecord.branch == branch)
+        dwell_stmt = dwell_stmt.where(DwellVisitRecord.branch == branch)
+        cross_stmt = cross_stmt.where(LineCrossingRecord.branch == branch)
     if camera:
         occ_stmt = occ_stmt.where(OccupancyRecord.camera == camera)
         dwell_stmt = dwell_stmt.where(DwellVisitRecord.camera == camera)
@@ -190,47 +195,157 @@ def create_app(
     def me(current_user: dict[str, str] = Depends(get_current_user)):
         return current_user
 
+    @fastapi_app.get("/api/branches", dependencies=[Depends(get_current_user)])
+    def list_branches(db: Session = Depends(get_db)):
+        occ_branches = set(db.scalars(select(OccupancyRecord.branch).distinct()).all())
+        issue_branches = set(db.scalars(select(OperationalIssueRecord.branch).distinct()).all())
+        return {"branches": sorted(occ_branches | issue_branches)}
+
+    @fastapi_app.get("/api/fleet", dependencies=[Depends(get_current_user)])
+    def list_fleet(db: Session = Depends(get_db)):
+        occ_pairs = set(
+            db.execute(select(OccupancyRecord.branch, OccupancyRecord.camera).distinct()).all()
+        )
+        issue_pairs = set(
+            db.execute(
+                select(OperationalIssueRecord.branch, OperationalIssueRecord.camera).distinct()
+            ).all()
+        )
+        all_pairs = sorted(occ_pairs | issue_pairs)
+        branches = sorted({branch_name for branch_name, _ in all_pairs})
+        return {
+            "branches": branches,
+            "cameras": [{"branch": b, "camera": c} for b, c in all_pairs],
+        }
+
     @fastapi_app.get("/api/cameras", dependencies=[Depends(get_current_user)])
-    def list_cameras(db: Session = Depends(get_db)):
+    def list_cameras(
+        branch: str | None = Query(default=None),
+        db: Session = Depends(get_db),
+    ):
         stmt = select(OccupancyRecord.camera).distinct().order_by(OccupancyRecord.camera)
+        if branch:
+            stmt = stmt.where(OccupancyRecord.branch == branch)
         return {"cameras": list(db.scalars(stmt).all())}
 
     @fastapi_app.get("/api/live", dependencies=[Depends(get_current_user)])
     def live_snapshot(
+        branch: str | None = Query(default=None),
         camera: str | None = Query(default=None),
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
-        stmt = select(OccupancyRecord).order_by(desc(OccupancyRecord.timestamp)).limit(1)
         if camera:
+            stmt = select(OccupancyRecord).order_by(desc(OccupancyRecord.timestamp)).limit(1)
+            if branch:
+                stmt = stmt.where(OccupancyRecord.branch == branch)
             stmt = stmt.where(OccupancyRecord.camera == camera)
-        row = db.scalars(stmt).first()
-        if row is None:
-            return {"camera": camera, "has_data": False}
+            row = db.scalars(stmt).first()
+            if row is None:
+                return {"branch": branch, "camera": camera, "has_data": False}
+            return {
+                "has_data": True,
+                "branch": row.branch,
+                "camera": row.camera,
+                "timestamp": _to_local_iso(row.timestamp, tz),
+                "customers": row.customers,
+                "staff": row.staff,
+                "queue": row.queue,
+                "entries": row.entries,
+                "exits": row.exits,
+            }
+
+        # Aggregate latest sample per (branch, camera) across the branch or entire fleet.
+        pair_stmt = select(OccupancyRecord.branch, OccupancyRecord.camera).distinct()
+        if branch:
+            pair_stmt = pair_stmt.where(OccupancyRecord.branch == branch)
+        pairs = sorted(db.execute(pair_stmt).all())
+        if not pairs:
+            return {"branch": branch, "camera": None, "has_data": False}
+
+        latest_rows: list[OccupancyRecord] = []
+        for pair_branch, pair_camera in pairs:
+            row = db.scalars(
+                select(OccupancyRecord)
+                .where(
+                    OccupancyRecord.branch == pair_branch,
+                    OccupancyRecord.camera == pair_camera,
+                )
+                .order_by(desc(OccupancyRecord.timestamp))
+                .limit(1)
+            ).first()
+            if row is not None:
+                latest_rows.append(row)
+
+        if not latest_rows:
+            return {"branch": branch, "camera": None, "has_data": False}
+
+        if len(latest_rows) == 1:
+            single = latest_rows[0]
+            return {
+                "has_data": True,
+                "branch": single.branch,
+                "camera": single.camera,
+                "cameras_reporting": 1,
+                "timestamp": _to_local_iso(single.timestamp, tz),
+                "customers": single.customers,
+                "staff": single.staff,
+                "queue": single.queue,
+                "entries": single.entries,
+                "exits": single.exits,
+            }
+
+        def _sum_optional(values: list[int | None]) -> int | None:
+            present = [v for v in values if v is not None]
+            return sum(present) if present else None
+
+        newest_row = max(
+            latest_rows,
+            key=lambda r: (
+                r.timestamp.replace(tzinfo=timezone.utc)
+                if r.timestamp.tzinfo is None
+                else r.timestamp.astimezone(timezone.utc)
+            ),
+        )
         return {
             "has_data": True,
-            "camera": row.camera,
-            "timestamp": _to_local_iso(row.timestamp, tz),
-            "customers": row.customers,
-            "staff": row.staff,
-            "queue": row.queue,
-            "entries": row.entries,
-            "exits": row.exits,
+            "branch": branch,
+            "camera": None,
+            "cameras_reporting": len(latest_rows),
+            "timestamp": _to_local_iso(newest_row.timestamp, tz),
+            "customers": sum(r.customers for r in latest_rows),
+            "staff": sum(r.staff for r in latest_rows),
+            "queue": _sum_optional([r.queue for r in latest_rows]),
+            "entries": _sum_optional([r.entries for r in latest_rows]),
+            "exits": _sum_optional([r.exits for r in latest_rows]),
+            "per_camera": [
+                {
+                    "branch": r.branch,
+                    "camera": r.camera,
+                    "timestamp": _to_local_iso(r.timestamp, tz),
+                    "customers": r.customers,
+                    "staff": r.staff,
+                    "queue": r.queue,
+                }
+                for r in latest_rows
+            ],
         }
 
     @fastapi_app.get("/api/summary/daily", dependencies=[Depends(get_current_user)])
     def daily_summary(
+        branch: str | None = Query(default=None),
         camera: str | None = Query(default=None),
         window: str = Query(default="24h"),
         days: int = Query(default=7, ge=1, le=365),
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
-        occ_df, dwell_df, cross_df = _load_frames(db, camera, days=days, tz=tz)
+        occ_df, dwell_df, cross_df = _load_frames(db, camera, branch=branch, days=days, tz=tz)
         if occ_df.empty:
-            return {"window": window, "tz": tz, "days": days, "rows": []}
+            return {"branch": branch, "window": window, "tz": tz, "days": days, "rows": []}
         result = build_report(occ_df, dwell_df, cross_df, window=window, tz=tz)
         return {
+            "branch": branch,
             "window": window,
             "tz": tz,
             "days": days,
@@ -239,25 +354,34 @@ def create_app(
 
     @fastapi_app.get("/api/hourly", dependencies=[Depends(get_current_user)])
     def hourly_breakdown(
+        branch: str | None = Query(default=None),
         camera: str | None = Query(default=None),
         days: int = Query(default=7, ge=1, le=365),
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
-        occ_df, dwell_df, cross_df = _load_frames(db, camera, days=days, tz=tz)
+        occ_df, dwell_df, cross_df = _load_frames(db, camera, branch=branch, days=days, tz=tz)
         if occ_df.empty:
-            return {"tz": tz, "days": days, "rows": []}
+            return {"branch": branch, "tz": tz, "days": days, "rows": []}
         result = build_report(occ_df, dwell_df, cross_df, window="24h", tz=tz)
-        return {"tz": tz, "days": days, "rows": result.hourly.to_dict(orient="records")}
+        return {
+            "branch": branch,
+            "tz": tz,
+            "days": days,
+            "rows": result.hourly.to_dict(orient="records"),
+        }
 
     @fastapi_app.get("/api/dwell", dependencies=[Depends(get_current_user)])
     def dwell_stats(
+        branch: str | None = Query(default=None),
         camera: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=500),
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
         stmt = select(DwellVisitRecord).order_by(desc(DwellVisitRecord.entered_at)).limit(limit)
+        if branch:
+            stmt = stmt.where(DwellVisitRecord.branch == branch)
         if camera:
             stmt = stmt.where(DwellVisitRecord.camera == camera)
         rows = db.scalars(stmt).all()
@@ -268,6 +392,7 @@ def create_app(
             "max_duration_s": round(max(durations), 2) if durations else 0.0,
             "visits": [
                 {
+                    "branch": r.branch,
                     "camera": r.camera,
                     "zone": r.zone,
                     "track_id": r.track_id,
@@ -281,6 +406,7 @@ def create_app(
 
     @fastapi_app.get("/api/issues")
     def list_issues(
+        branch: str | None = Query(default=None),
         camera: str | None = Query(default=None),
         department: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=500),
@@ -300,6 +426,8 @@ def create_app(
             effective_department = department
 
         stmt = select(OperationalIssueRecord).order_by(desc(OperationalIssueRecord.started_at)).limit(limit)
+        if branch:
+            stmt = stmt.where(OperationalIssueRecord.branch == branch)
         if camera:
             stmt = stmt.where(OperationalIssueRecord.camera == camera)
         if effective_department:
@@ -310,6 +438,7 @@ def create_app(
             "count": len(rows),
             "issues": [
                 {
+                    "branch": r.branch,
                     "camera": r.camera,
                     "issue_type": r.issue_type,
                     "department": r.department,
@@ -394,6 +523,7 @@ DASHBOARD_HTML = """<!doctype html>
       <div id="status" class="status">جارٍ التحميل...</div>
     </div>
     <div class="controls">
+      <select id="branchSelect"><option value="">كل الفروع</option></select>
       <select id="cameraSelect"><option value="">كل الكاميرات</option></select>
       <select id="windowSelect">
         <option value="24h">يومي (24 ساعة)</option>
@@ -443,6 +573,7 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 
   <script>
+    const branchSel = document.getElementById('branchSelect');
     const camSel = document.getElementById('cameraSelect');
     const winSel = document.getElementById('windowSelect');
     const statusEl = document.getElementById('status');
@@ -453,8 +584,21 @@ DASHBOARD_HTML = """<!doctype html>
       return res.json();
     }
 
+    async function loadBranches() {
+      const data = await fetchJson('/api/branches');
+      const current = branchSel.value;
+      branchSel.innerHTML = '<option value="">كل الفروع</option>';
+      for (const b of data.branches) {
+        const opt = document.createElement('option');
+        opt.value = b; opt.textContent = b;
+        branchSel.appendChild(opt);
+      }
+      if (data.branches.includes(current)) branchSel.value = current;
+    }
+
     async function loadCameras() {
-      const data = await fetchJson('/api/cameras');
+      const branchQuery = branchSel.value ? `?branch=${encodeURIComponent(branchSel.value)}` : '';
+      const data = await fetchJson('/api/cameras' + branchQuery);
       const current = camSel.value;
       camSel.innerHTML = '<option value="">كل الكاميرات</option>';
       for (const cam of data.cameras) {
@@ -509,6 +653,7 @@ DASHBOARD_HTML = """<!doctype html>
         const badgeColor = r.severity === 'critical' ? '#ef4444' : '#f59e0b';
         return `<tr>
           <td style="direction:ltr">${(r.started_at || '').slice(0, 19).replace('T', ' ')}</td>
+          <td style="direction:ltr">${r.branch || 'default'} / ${r.camera}</td>
           <td><span style="color:${badgeColor};font-weight:600">${r.severity}</span></td>
           <td>${r.department}</td>
           <td>${r.issue_type}</td>
@@ -518,7 +663,7 @@ DASHBOARD_HTML = """<!doctype html>
       }).join('');
       el.innerHTML = `<table>
         <thead><tr>
-          <th>الوقت</th><th>الخطورة</th><th>القسم</th><th>النوع</th><th>المدة</th><th>التفاصيل</th>
+          <th>الوقت</th><th>الفرع / الكاميرا</th><th>الخطورة</th><th>القسم</th><th>النوع</th><th>المدة</th><th>التفاصيل</th>
         </tr></thead>
         <tbody>${trs}</tbody>
       </table>`;
@@ -526,9 +671,11 @@ DASHBOARD_HTML = """<!doctype html>
 
     async function refresh() {
       try {
-        const cam = camSel.value ? `camera=${encodeURIComponent(camSel.value)}` : '';
-        const q = cam ? `?${cam}` : '';
-        const qs = `?window=${winSel.value}${cam ? '&' + cam : ''}`;
+        const params = [];
+        if (branchSel.value) params.push(`branch=${encodeURIComponent(branchSel.value)}`);
+        if (camSel.value) params.push(`camera=${encodeURIComponent(camSel.value)}`);
+        const q = params.length ? `?${params.join('&')}` : '';
+        const qs = `?window=${winSel.value}${params.length ? '&' + params.join('&') : ''}`;
         const [me, live, summary, hourly, issues] = await Promise.all([
           fetchJson('/api/me'),
           fetchJson('/api/live' + q),
@@ -540,7 +687,10 @@ DASHBOARD_HTML = """<!doctype html>
         if (live.has_data) {
           document.getElementById('kpiLiveCust').textContent = live.customers;
           document.getElementById('kpiLiveStaff').textContent = live.staff;
-          document.getElementById('kpiLiveTime').textContent = (live.timestamp || '').slice(0, 19).replace('T', ' ');
+          const tsText = (live.timestamp || '').slice(0, 19).replace('T', ' ');
+          document.getElementById('kpiLiveTime').textContent = live.cameras_reporting > 1
+            ? `${tsText} (${live.cameras_reporting} كاميرات)`
+            : tsText;
         }
         const latest = summary.rows[summary.rows.length - 1];
         if (latest) {
@@ -559,10 +709,11 @@ DASHBOARD_HTML = """<!doctype html>
       }
     }
 
+    branchSel.addEventListener('change', async () => { camSel.value = ''; await loadCameras(); await refresh(); });
     camSel.addEventListener('change', refresh);
     winSel.addEventListener('change', refresh);
-    document.getElementById('refreshBtn').addEventListener('click', async () => { await loadCameras(); await refresh(); });
-    loadCameras().then(refresh);
+    document.getElementById('refreshBtn').addEventListener('click', async () => { await loadBranches(); await loadCameras(); await refresh(); });
+    loadBranches().then(loadCameras).then(refresh);
     setInterval(refresh, 15000);
   </script>
 </body>

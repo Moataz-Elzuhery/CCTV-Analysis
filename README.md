@@ -161,7 +161,28 @@ uvicorn src.backend.api:app --host 0.0.0.0 --port 8000
 
 ---
 
-## 9) الاختبارات (تشتغل بدون GPU ولا موديل)
+## 9) تشغيل أكتر من كاميرا وأكتر من فرع (Multi-Branch & Multi-Camera)
+تقدر تدير كل الفروع والكاميرات من ملف واحد (`configs/fleet.json`) منسوخ من [`configs/fleet.example.json`](configs/fleet.example.json):
+
+```powershell
+# 1) معاينة الأوامر بدون تشغيل:
+python -m src.multi_camera --fleet configs/fleet.example.json --dry-run
+
+# 2) تشغيل كل الكاميرات المفعّلة في كل الفروع 24/7 (كل كاميرا في process مستقل):
+python -m src.multi_camera --fleet configs/fleet.json --headless
+
+# أو تشغيل فرع واحد فقط:
+python -m src.multi_camera --fleet configs/fleet.json --branch mansoura --headless
+
+# 3) سحب بيانات كل الفروع والكاميرات تلقائيًا لقاعدة البيانات:
+python -m src.backend.ingest --fleet configs/fleet.json --watch --interval 5
+```
+* كل كاميرا بتتخزن في مسار مستقل `data/output/fleet/<branch>/<camera>/` وبتتربط في قاعدة البيانات والداشبورد بـ `(branch, camera)` عشان نفس أسماء الكاميرات في فروع مختلفة متتداخلش أبدًا.
+* لوحة التحكم بتسمح بالفلترة حسب **الفرع** ثم **الكاميرا** أو عرض إجمالي الفرع / كل الفروع لحظيًا.
+
+---
+
+## 10) الاختبارات (تشتغل بدون GPU ولا موديل)
 ```powershell
 python -m pytest
 ```
@@ -214,6 +235,6 @@ tests/                       اختبارات شاملة (81 اختبار)
 
 ---
 
-## 10) الرخصة وحقوق الملكية (License)
+## 11) الرخصة وحقوق الملكية (License)
 - كود هذا المشروع مرخّص تحت رخصة **[Apache License 2.0](LICENSE)** — `Copyright 2026 Moataz Elzuhery` (راجع ملف [NOTICE](NOTICE)).
 - **المكتبات الخارجية:** التبعيات والموديلات الخارجية المستخدمة في التشغيل (مثل **Ultralytics YOLO** المرخّصة تحت **AGPL-3.0**) تظل خاضعة لرخصها الأصلية عند إعادة التوزيع أو الاستخدام التجاري.

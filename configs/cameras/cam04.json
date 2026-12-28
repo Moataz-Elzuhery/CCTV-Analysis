@@ -1,5 +1,6 @@
 {
   "name": "cam04",
+  "branch": "remas_main",
   "description": "Camera 04 - Main counter & walkway (normalized 0-1 coordinates)",
   "zones": {
     "customers": [
