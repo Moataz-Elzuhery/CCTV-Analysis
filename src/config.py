@@ -32,9 +32,9 @@ DEFAULT_CUSTOMER_ZONE: tuple[Point, ...] = (
 # is marked as staff regardless of uniform color (e.g. cashiers in dark suits).
 DEFAULT_STAFF_ZONES: dict[str, tuple[Point, ...]] = {
     "left_counter": (
-        (0.00, 0.42),
-        (0.19, 0.42),
-        (0.19, 0.65),
+        (0.00, 0.36),
+        (0.17, 0.36),
+        (0.17, 0.65),
         (0.00, 0.65),
     ),
     "right_counter": (
@@ -78,6 +78,7 @@ class Settings:
     # Optional trained crop classifier (e.g. models/staff_cls.pt). When set, replaces
     # the color heuristic with batched neural classification + per-track voting.
     staff_classifier_path: Path | None = None
+    staff_cls_threshold: float = 0.65
     # Optional trained PPE detection model (gloves, mask, hair_cover). When set,
     # violations are emitted to *.issues.csv under department="food_safety".
     ppe_model_path: Path | None = None
@@ -278,6 +279,7 @@ _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "MIN_TRACK_SECONDS": ("min_track_seconds", float),
     "STAFF_WHITE_THRESHOLD": ("staff_white_threshold", float),
     "STAFF_CLASSIFIER_PATH": ("staff_classifier_path", _as_path),
+    "STAFF_CLS_THRESHOLD": ("staff_cls_threshold", float),
     "PPE_MODEL_PATH": ("ppe_model_path", _as_path),
     "PPE_CONFIDENCE": ("ppe_confidence", float),
     "PPE_VIOLATION_AFTER_S": ("ppe_violation_after_s", float),
