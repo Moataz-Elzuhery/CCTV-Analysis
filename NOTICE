@@ -1,0 +1,10 @@
+Remas CCTV Analytics
+Copyright 2026 Moataz Elzuhery
+
+This product includes software developed by Moataz Elzuhery
+(https://github.com/Moataz-Elzuhery/CCTV-Analysis), licensed under
+the Apache License, Version 2.0.
+
+Third-party dependencies (such as Ultralytics YOLO under AGPL-3.0,
+PyTorch, OpenCV, FastAPI, and others) remain subject to their
+respective original licenses.
