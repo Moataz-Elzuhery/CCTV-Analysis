@@ -150,6 +150,7 @@ def main() -> None:
             model=load_yolo_model(settings.staff_classifier_path),
             device=settings.device,
             threshold=settings.staff_cls_threshold,
+            staff_zone_confirm_frames=settings.staff_zone_confirm_frames,
         )
     ppe_checker = None
     if settings.ppe_model_path is not None:

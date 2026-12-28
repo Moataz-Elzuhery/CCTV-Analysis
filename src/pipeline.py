@@ -160,6 +160,7 @@ def run_pipeline(
                 classifier = UniformStaffClassifier(
                     white_threshold=settings.staff_white_threshold,
                     staff_zones=staff_zones_px,
+                    staff_zone_confirm_frames=settings.staff_zone_confirm_frames,
                 )
             counter = ZoneCounter(zones_px, track_unique_ids=keep_history)
             dwell_tracker = DwellTracker(min_dwell_s=min_dwell_s)
