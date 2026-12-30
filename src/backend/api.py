@@ -6,12 +6,14 @@ Run locally (SQLite by default, or set DATABASE_URL for PostgreSQL):
 
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -19,6 +21,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from src.backend.auth import verify_password
+from src.config import PROJECT_ROOT
 from src.backend.db import (
     DashboardUser,
     DwellVisitRecord,
@@ -30,6 +33,19 @@ from src.backend.db import (
     make_session_factory,
 )
 from tools.report import DEFAULT_TZ, build_report
+
+logger = logging.getLogger(__name__)
+
+
+def _validate_tz(tz_name: str) -> ZoneInfo:
+    """Validate an IANA timezone name or return HTTP 400."""
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid timezone: {tz_name!r}",
+        ) from exc
 
 
 def _to_local_iso(dt: datetime, tz_name: str = DEFAULT_TZ) -> str:
@@ -130,6 +146,18 @@ def create_app(
         if dashboard_password is not None
         else os.environ.get("DASHBOARD_PASSWORD", "")
     )
+    with SessionLocal() as startup_db:
+        has_startup_users = (
+            startup_db.scalars(
+                select(DashboardUser.id).where(DashboardUser.is_active.is_(True)).limit(1)
+            ).first()
+            is not None
+        )
+    if not auth_password and not has_startup_users:
+        logger.warning(
+            "Dashboard running WITHOUT authentication. Set DASHBOARD_PASSWORD in .env "
+            "or create users with `python -m src.backend.auth`."
+        )
     security = HTTPBasic(auto_error=False)
 
     def get_db():
@@ -235,6 +263,7 @@ def create_app(
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
+        _validate_tz(tz)
         if camera:
             stmt = select(OccupancyRecord).order_by(desc(OccupancyRecord.timestamp)).limit(1)
             if branch:
@@ -340,10 +369,14 @@ def create_app(
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
+        _validate_tz(tz)
         occ_df, dwell_df, cross_df = _load_frames(db, camera, branch=branch, days=days, tz=tz)
         if occ_df.empty:
             return {"branch": branch, "window": window, "tz": tz, "days": days, "rows": []}
-        result = build_report(occ_df, dwell_df, cross_df, window=window, tz=tz)
+        try:
+            result = build_report(occ_df, dwell_df, cross_df, window=window, tz=tz)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         return {
             "branch": branch,
             "window": window,
@@ -360,6 +393,7 @@ def create_app(
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
+        _validate_tz(tz)
         occ_df, dwell_df, cross_df = _load_frames(db, camera, branch=branch, days=days, tz=tz)
         if occ_df.empty:
             return {"branch": branch, "tz": tz, "days": days, "rows": []}
@@ -379,6 +413,7 @@ def create_app(
         tz: str = Query(default=DEFAULT_TZ),
         db: Session = Depends(get_db),
     ):
+        _validate_tz(tz)
         stmt = select(DwellVisitRecord).order_by(desc(DwellVisitRecord.entered_at)).limit(limit)
         if branch:
             stmt = stmt.where(DwellVisitRecord.branch == branch)
@@ -414,6 +449,7 @@ def create_app(
         current_user: dict[str, str] = Depends(get_current_user),
         db: Session = Depends(get_db),
     ):
+        _validate_tz(tz)
         user_dept = current_user["department"]
         if user_dept != "all":
             if department is not None and department != user_dept:
@@ -578,6 +614,15 @@ DASHBOARD_HTML = """<!doctype html>
     const winSel = document.getElementById('windowSelect');
     const statusEl = document.getElementById('status');
 
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
     async function fetchJson(url) {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -618,9 +663,9 @@ DASHBOARD_HTML = """<!doctype html>
         const pct = Math.max(4, Math.round((val / maxVal) * 140));
         const hour = (r.hour || '').slice(11, 16) || r.hour;
         return `<div class="bar-col">
-          <div class="bar-val">${val}</div>
-          <div class="bar" style="height:${pct}px" title="الذروة: ${r.customers_peak ?? '-'}"></div>
-          <div class="bar-lbl">${hour}</div>
+          <div class="bar-val">${escapeHtml(val)}</div>
+          <div class="bar" style="height:${pct}px" title="الذروة: ${escapeHtml(r.customers_peak ?? '-')}"></div>
+          <div class="bar-lbl">${escapeHtml(hour)}</div>
         </div>`;
       }).join('');
     }
@@ -629,13 +674,13 @@ DASHBOARD_HTML = """<!doctype html>
       const el = document.getElementById('summaryTable');
       if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد بيانات بعد</div>'; return; }
       const trs = rows.map(r => `<tr>
-        <td style="direction:ltr">${(r.window_start || '').slice(0, 16).replace('T', ' ')}</td>
-        <td>${r.customers_avg ?? '-'}</td>
-        <td>${r.customers_peak ?? '-'}</td>
-        <td style="direction:ltr">${r.peak_hour ?? '-'}</td>
-        <td>${r.staff_avg ?? '-'}</td>
-        <td>${r.dwell_avg_s != null ? r.dwell_avg_s + 's' : '-'}</td>
-        <td>${r.entries ?? '-'}</td>
+        <td style="direction:ltr">${escapeHtml((r.window_start || '').slice(0, 16).replace('T', ' '))}</td>
+        <td>${escapeHtml(r.customers_avg ?? '-')}</td>
+        <td>${escapeHtml(r.customers_peak ?? '-')}</td>
+        <td style="direction:ltr">${escapeHtml(r.peak_hour ?? '-')}</td>
+        <td>${escapeHtml(r.staff_avg ?? '-')}</td>
+        <td>${escapeHtml(r.dwell_avg_s != null ? r.dwell_avg_s + 's' : '-')}</td>
+        <td>${escapeHtml(r.entries ?? '-')}</td>
       </tr>`).join('');
       el.innerHTML = `<table>
         <thead><tr>
@@ -652,13 +697,13 @@ DASHBOARD_HTML = """<!doctype html>
       const trs = rows.map(r => {
         const badgeColor = r.severity === 'critical' ? '#ef4444' : '#f59e0b';
         return `<tr>
-          <td style="direction:ltr">${(r.started_at || '').slice(0, 19).replace('T', ' ')}</td>
-          <td style="direction:ltr">${r.branch || 'default'} / ${r.camera}</td>
-          <td><span style="color:${badgeColor};font-weight:600">${r.severity}</span></td>
-          <td>${r.department}</td>
-          <td>${r.issue_type}</td>
-          <td>${r.duration_s}s</td>
-          <td>${r.details || '-'}</td>
+          <td style="direction:ltr">${escapeHtml((r.started_at || '').slice(0, 19).replace('T', ' '))}</td>
+          <td style="direction:ltr">${escapeHtml(r.branch || 'default')} / ${escapeHtml(r.camera)}</td>
+          <td><span style="color:${badgeColor};font-weight:600">${escapeHtml(r.severity)}</span></td>
+          <td>${escapeHtml(r.department)}</td>
+          <td>${escapeHtml(r.issue_type)}</td>
+          <td>${escapeHtml(r.duration_s)}s</td>
+          <td>${escapeHtml(r.details || '-')}</td>
         </tr>`;
       }).join('');
       el.innerHTML = `<table>
@@ -720,4 +765,5 @@ DASHBOARD_HTML = """<!doctype html>
 </html>
 """
 
+load_dotenv(PROJECT_ROOT / ".env")
 app = create_app()
