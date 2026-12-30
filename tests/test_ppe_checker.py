@@ -97,3 +97,77 @@ def test_ppe_explicit_negative_no_mask_emits_on_flush():
     assert flushed[0].department == "food_safety"
     assert flushed[0].severity == "critical"
     assert "mask" in flushed[0].details
+
+
+def test_ppe_occlusion_within_grace_does_not_flag_staff():
+    """Once seen wearing all items, brief hiding by body/angle within `seen_grace_s` stays compliant."""
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    checker = PPEChecker(
+        # t=0: all 3 seen | t=5 & t=18: mask hidden | t=19: mask visible again
+        model=_FakePPEModel([[0, 1, 2], [0, 2], [0, 2], [0, 1, 2]]),
+        violation_after_s=10.0,
+        seen_grace_s=20.0,
+    )
+    assert checker.check(frame, [_staff()], time_s=0.0, timestamp="2026-12-28T10:00:00+02:00") == []
+    assert checker.check(frame, [_staff()], time_s=5.0, timestamp="2026-12-28T10:00:05+02:00") == []
+    assert checker.last_statuses[4].missing_items == ()
+    assert checker.check(frame, [_staff()], time_s=18.0, timestamp="2026-12-28T10:00:18+02:00") == []
+    assert checker.last_statuses[4].missing_items == ()
+    assert checker.check(frame, [_staff()], time_s=19.0, timestamp="2026-12-28T10:00:19+02:00") == []
+    assert checker.flush() == []
+    assert checker.compliance_rate_pct == 100.0
+    assert checker.violation_count == 0
+
+
+def test_ppe_occlusion_past_grace_triggers_confirmed_violation():
+    """If an item stays unseen past `seen_grace_s` AND `violation_after_s`, it turns red and emits."""
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    checker = PPEChecker(
+        # t=0: all 3 seen | t=21 (> grace 20s): start span | t=32 (11s missing): confirm red
+        model=_FakePPEModel([[0, 1, 2], [0, 2], [0, 2]]),
+        violation_after_s=10.0,
+        seen_grace_s=20.0,
+    )
+    checker.check(frame, [_staff()], time_s=0.0, timestamp="2026-12-28T10:00:00+02:00")
+    checker.check(frame, [_staff()], time_s=21.0, timestamp="2026-12-28T10:00:21+02:00")
+    assert checker.last_statuses[4].missing_items == ()  # not yet debounced
+    checker.check(frame, [_staff()], time_s=32.0, timestamp="2026-12-28T10:00:32+02:00")
+    assert checker.last_statuses[4].missing_items == ("mask",)
+    issues = checker.flush()
+    assert len(issues) == 1
+    assert "mask" in issues[0].details
+
+
+def test_ppe_no_instant_red_overlay_before_violation_after_s():
+    """Never flash a red box on frame 1; only after missing continuously for `violation_after_s`."""
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    checker = PPEChecker(
+        model=_FakePPEModel([[1, 2], [1, 2], [1, 2]]),
+        violation_after_s=10.0,
+        seen_grace_s=20.0,
+    )
+    checker.check(frame, [_staff()], time_s=0.0, timestamp="2026-12-28T10:00:00+02:00")
+    assert checker.last_statuses[4].missing_items == ()
+    checker.check(frame, [_staff()], time_s=5.0, timestamp="2026-12-28T10:00:05+02:00")
+    assert checker.last_statuses[4].missing_items == ()
+    checker.check(frame, [_staff()], time_s=11.0, timestamp="2026-12-28T10:00:11+02:00")
+    assert checker.last_statuses[4].missing_items == ("gloves",)
+
+
+def test_ppe_explicit_negative_overrides_occlusion_grace():
+    """Explicit `no_mask` clears occlusion memory immediately instead of waiting for `seen_grace_s`."""
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    checker = PPEChecker(
+        # t=0: wearing mask | t=2 & t=8: explicit `no_mask` (3)
+        model=_FakePPEModel([[0, 1, 2], [0, 2, 3], [0, 2, 3]]),
+        violation_after_s=5.0,
+        seen_grace_s=20.0,
+    )
+    checker.check(frame, [_staff()], time_s=0.0, timestamp="2026-12-28T10:00:00+02:00")
+    checker.check(frame, [_staff()], time_s=2.0, timestamp="2026-12-28T10:00:02+02:00")
+    assert checker.last_statuses[4].missing_items == ()
+    checker.check(frame, [_staff()], time_s=8.0, timestamp="2026-12-28T10:00:08+02:00")
+    assert checker.last_statuses[4].missing_items == ("mask",)
+    issues = checker.flush()
+    assert len(issues) == 1
+    assert "mask" in issues[0].details

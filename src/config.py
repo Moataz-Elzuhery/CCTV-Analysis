@@ -32,9 +32,10 @@ DEFAULT_CUSTOMER_ZONE: tuple[Point, ...] = (
 # is marked as staff regardless of uniform color (e.g. cashiers in dark suits).
 DEFAULT_STAFF_ZONES: dict[str, tuple[Point, ...]] = {
     "left_counter": (
-        (0.00, 0.42),
-        (0.19, 0.42),
-        (0.19, 0.65),
+        (0.00, 0.41),
+        (0.12, 0.41),
+        (0.17, 0.45),
+        (0.17, 0.65),
         (0.00, 0.65),
     ),
     "right_counter": (
@@ -78,11 +79,22 @@ class Settings:
     # Optional trained crop classifier (e.g. models/staff_cls.pt). When set, replaces
     # the color heuristic with batched neural classification + per-track voting.
     staff_classifier_path: Path | None = None
+    staff_cls_threshold: float = 0.65
+    # Frames a person must stand inside a staff zone before becoming sticky staff.
+    staff_zone_confirm_frames: int = 12
     # Optional trained PPE detection model (gloves, mask, hair_cover). When set,
     # violations are emitted to *.issues.csv under department="food_safety".
     ppe_model_path: Path | None = None
+    ppe_confidence: float = 0.35
+    # Seconds an item must remain unseen/missing before confirming a violation.
+    ppe_violation_after_s: float = 10.0
+    # Occlusion grace: once an item is seen on a staff member, ignore temporary
+    # disappearance (turning away / counter occlusion) for this many seconds.
+    ppe_seen_grace_s: float = 20.0
 
     # Optional per-camera JSON config (see configs/cameras/cam04.json).
+    branch_name: str = "default"
+    camera_name: str = "cam04"
     camera_config: Path | None = None
     # Named polygon zones (fractions of frame width/height so they work at any
     # resolution). People whose feet fall inside a zone are counted live.
@@ -118,9 +130,13 @@ class Settings:
         return settings
 
     def with_camera_config(self, config_path: Path) -> "Settings":
-        """Load per-camera polygons (`zones`, `staff_zones`, `queue_zone`, `entry_line`)."""
+        """Load per-camera identity and polygons (`branch`, `name`, `zones`, `staff_zones`, `queue_zone`, `entry_line`)."""
         data = load_camera_config(config_path)
         updates: dict[str, object] = {"camera_config": config_path}
+        if "branch_name" in data:
+            updates["branch_name"] = data["branch_name"]
+        if "camera_name" in data:
+            updates["camera_name"] = data["camera_name"]
         if "zones" in data:
             updates["zones"] = data["zones"]
         if "staff_zones" in data:
@@ -218,6 +234,10 @@ def load_camera_config(config_path: Path) -> dict[str, object]:
         raise ValueError(f"Camera config must be a JSON object: {config_path}")
 
     parsed: dict[str, object] = {}
+    if isinstance(raw.get("branch"), str) and raw["branch"].strip():
+        parsed["branch_name"] = raw["branch"].strip()
+    if isinstance(raw.get("name"), str) and raw["name"].strip():
+        parsed["camera_name"] = raw["name"].strip()
     if raw.get("zones") is not None:
         if not isinstance(raw["zones"], dict) or not raw["zones"]:
             raise ValueError("Camera config 'zones' must be a non-empty object")
@@ -247,6 +267,8 @@ def load_camera_config(config_path: Path) -> dict[str, object]:
 
 # environment variable -> (Settings field, converter)
 _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
+    "BRANCH_NAME": ("branch_name", str),
+    "CAMERA_NAME": ("camera_name", str),
     "CAMERA_CONFIG": ("camera_config", _as_path),
     "VIDEO_SOURCE": ("video_source", _as_video_source),
     "OUTPUT_PATH": ("output_path", _as_path),
@@ -260,7 +282,12 @@ _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "MIN_TRACK_SECONDS": ("min_track_seconds", float),
     "STAFF_WHITE_THRESHOLD": ("staff_white_threshold", float),
     "STAFF_CLASSIFIER_PATH": ("staff_classifier_path", _as_path),
+    "STAFF_CLS_THRESHOLD": ("staff_cls_threshold", float),
+    "STAFF_ZONE_CONFIRM_FRAMES": ("staff_zone_confirm_frames", int),
     "PPE_MODEL_PATH": ("ppe_model_path", _as_path),
+    "PPE_CONFIDENCE": ("ppe_confidence", float),
+    "PPE_VIOLATION_AFTER_S": ("ppe_violation_after_s", float),
+    "PPE_SEEN_GRACE_S": ("ppe_seen_grace_s", float),
     "LOG_DIR": ("log_dir", _as_path),
     "RECONNECT_DELAY_S": ("reconnect_delay_s", float),
     "MAX_RECONNECT_ATTEMPTS": ("max_reconnect_attempts", int),

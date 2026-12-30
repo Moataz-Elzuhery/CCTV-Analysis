@@ -1,0 +1,38 @@
+{
+  "output_root": "data/output/fleet",
+  "branches": [
+    {
+      "branch": "mansoura",
+      "cameras": [
+        {
+          "name": "cam04_counter",
+          "enabled": true,
+          "config": "configs/cameras/cam04.json",
+          "source_env": "RTSP_MANSOURA_CAM04",
+          "source": "data/raw/test.mp4",
+          "process_fps": 6
+        },
+        {
+          "name": "cam02_kitchen",
+          "enabled": false,
+          "config": "configs/cameras/cam04.json",
+          "source_env": "RTSP_MANSOURA_CAM02",
+          "process_fps": 6,
+          "ppe_model_path": "models/ppe.pt"
+        }
+      ]
+    },
+    {
+      "branch": "cairo_nasr_city",
+      "cameras": [
+        {
+          "name": "cam01_main",
+          "enabled": false,
+          "config": "configs/cameras/cam04.json",
+          "source_env": "RTSP_CAIRO_CAM01",
+          "process_fps": 6
+        }
+      ]
+    }
+  ]
+}

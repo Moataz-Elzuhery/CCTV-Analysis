@@ -82,6 +82,35 @@ def split_dataset_by_track(
     return stats
 
 
+def _balance_train_split(train_dir: Path, seed: int = 42) -> dict[str, int]:
+    """Oversample the minority class INSIDE `train_dir` only (never touches val or test)."""
+    class_files: dict[str, list[Path]] = {}
+    for class_name in ("customer", "staff"):
+        class_dir = train_dir / class_name
+        class_files[class_name] = sorted(
+            p for p in class_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+        )
+
+    target_count = max((len(files) for files in class_files.values()), default=0)
+    rng = random.Random(seed)
+    balanced_counts: dict[str, int] = {}
+
+    for class_name, files in class_files.items():
+        balanced_counts[class_name] = len(files)
+        if not files or len(files) >= target_count:
+            continue
+        needed = target_count - len(files)
+        dup_counter: dict[Path, int] = defaultdict(int)
+        for _ in range(needed):
+            source_file = rng.choice(files)
+            dup_counter[source_file] += 1
+            dest_name = f"{source_file.stem}_dup{dup_counter[source_file]}{source_file.suffix}"
+            shutil.copy2(source_file, train_dir / class_name / dest_name)
+            balanced_counts[class_name] += 1
+
+    return balanced_counts
+
+
 def evaluate_val_by_track(model, val_dir: Path, imgsz: int, device: str) -> tuple[float, float]:
     """Return `(image_accuracy_pct, track_vote_accuracy_pct)` on `val_dir`."""
     names = {int(k): str(v).lower() for k, v in model.names.items()}
@@ -134,6 +163,11 @@ def main() -> None:
         default=0.15,
         help="held-out test split by track (never used for epoch selection; 0 disables)",
     )
+    parser.add_argument(
+        "--balance-train",
+        action="store_true",
+        help="oversample minority class inside train split only to fix class imbalance",
+    )
     args = parser.parse_args()
 
     split_dir = args.data.parent / f"{args.data.name}_split"
@@ -141,6 +175,9 @@ def main() -> None:
         args.data, split_dir, val_ratio=args.val_ratio, test_ratio=args.test_ratio
     )
     print(f"Split by track -> {stats}")
+    if args.balance_train:
+        balanced = _balance_train_split(split_dir / "train")
+        print(f"Balanced train split -> {balanced}")
 
     from ultralytics import YOLO
 

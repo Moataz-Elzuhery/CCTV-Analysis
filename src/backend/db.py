@@ -18,6 +18,8 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     create_engine,
+    inspect,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -39,12 +41,15 @@ class Base(DeclarativeBase):
 
 
 class OccupancyRecord(Base):
-    """Per-second zone occupancy snapshot; unique on `(camera, timestamp)` for idempotent ingest."""
+    """Per-second zone occupancy snapshot; unique on `(branch, camera, timestamp)` for idempotent ingest."""
 
     __tablename__ = "occupancy_samples"
-    __table_args__ = (UniqueConstraint("camera", "timestamp", name="uq_occupancy_cam_ts"),)
+    __table_args__ = (
+        UniqueConstraint("branch", "camera", "timestamp", name="uq_occupancy_branch_cam_ts"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    branch: Mapped[str] = mapped_column(String(64), default="default", index=True)
     camera: Mapped[str] = mapped_column(String(64), index=True)
     timestamp: Mapped[object] = mapped_column(DateTime(timezone=True), index=True)
     time_s: Mapped[float] = mapped_column(Float, default=0.0)
@@ -56,14 +61,17 @@ class OccupancyRecord(Base):
 
 
 class ZoneEventRecord(Base):
-    """Zone occupancy change event; unique per `(camera, timestamp, zone, frame_index)` for idempotent ingest."""
+    """Zone occupancy change event; unique per `(branch, camera, timestamp, zone, frame_index)` for idempotent ingest."""
 
     __tablename__ = "zone_events"
     __table_args__ = (
-        UniqueConstraint("camera", "timestamp", "zone", "frame_index", name="uq_event_cam_ts_zone"),
+        UniqueConstraint(
+            "branch", "camera", "timestamp", "zone", "frame_index", name="uq_event_branch_cam_ts_zone"
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    branch: Mapped[str] = mapped_column(String(64), default="default", index=True)
     camera: Mapped[str] = mapped_column(String(64), index=True)
     timestamp: Mapped[object] = mapped_column(DateTime(timezone=True), index=True)
     frame_index: Mapped[int] = mapped_column(Integer, default=0)
@@ -73,14 +81,15 @@ class ZoneEventRecord(Base):
 
 
 class DwellVisitRecord(Base):
-    """Completed customer visit duration in a zone; unique per `(camera, zone, track_id, entered_at)` for idempotent ingest."""
+    """Completed customer visit duration in a zone; unique per `(branch, camera, zone, track_id, entered_at)` for idempotent ingest."""
 
     __tablename__ = "dwell_visits"
     __table_args__ = (
-        UniqueConstraint("camera", "zone", "track_id", "entered_at", name="uq_dwell_visit"),
+        UniqueConstraint("branch", "camera", "zone", "track_id", "entered_at", name="uq_dwell_visit"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    branch: Mapped[str] = mapped_column(String(64), default="default", index=True)
     camera: Mapped[str] = mapped_column(String(64), index=True)
     zone: Mapped[str] = mapped_column(String(64), index=True)
     track_id: Mapped[int] = mapped_column(Integer)
@@ -92,16 +101,22 @@ class DwellVisitRecord(Base):
 
 
 class LineCrossingRecord(Base):
-    """Entry/exit line crossing event; unique per `(camera, timestamp, track_id, direction)` for idempotent ingest."""
+    """Entry/exit line crossing event; unique per `(branch, camera, timestamp, track_id, direction)` for idempotent ingest."""
 
     __tablename__ = "line_crossings"
     __table_args__ = (
         UniqueConstraint(
-            "camera", "timestamp", "track_id", "direction", name="uq_crossing_cam_ts_tid_dir"
+            "branch",
+            "camera",
+            "timestamp",
+            "track_id",
+            "direction",
+            name="uq_crossing_branch_cam_ts_tid_dir",
         ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    branch: Mapped[str] = mapped_column(String(64), default="default", index=True)
     camera: Mapped[str] = mapped_column(String(64), index=True)
     timestamp: Mapped[object] = mapped_column(DateTime(timezone=True), index=True)
     frame_index: Mapped[int] = mapped_column(Integer, default=0)
@@ -111,14 +126,22 @@ class LineCrossingRecord(Base):
 
 
 class OperationalIssueRecord(Base):
-    """Detected operational/service/PPE issue routed to a department; unique per `(camera, issue_type, started_at)` for idempotent ingest."""
+    """Detected operational/service/PPE issue routed to a department; unique per `(branch, camera, issue_type, started_at, details)` for idempotent ingest."""
 
     __tablename__ = "operational_issues"
     __table_args__ = (
-        UniqueConstraint("camera", "issue_type", "started_at", name="uq_issue_cam_type_start"),
+        UniqueConstraint(
+            "branch",
+            "camera",
+            "issue_type",
+            "started_at",
+            "details",
+            name="uq_issue_branch_cam_type_start_details",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    branch: Mapped[str] = mapped_column(String(64), default="default", index=True)
     camera: Mapped[str] = mapped_column(String(64), index=True)
     issue_type: Mapped[str] = mapped_column(String(48), index=True)
     department: Mapped[str] = mapped_column(String(48), index=True)
@@ -148,8 +171,36 @@ def create_db_engine(database_url: str | None = None):
     return create_engine(url, future=True, connect_args=connect_args)
 
 
+_ANALYTICS_TABLES = (
+    "occupancy_samples",
+    "zone_events",
+    "dwell_visits",
+    "line_crossings",
+    "operational_issues",
+)
+
+
+def _ensure_branch_columns(engine) -> None:
+    """Safely add `branch` column to pre-existing single-branch databases."""
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        for table_name in _ANALYTICS_TABLES:
+            if table_name not in existing_tables:
+                continue
+            columns = {col["name"] for col in inspector.get_columns(table_name)}
+            if "branch" not in columns:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE {table_name} "
+                        "ADD COLUMN branch VARCHAR(64) NOT NULL DEFAULT 'default'"
+                    )
+                )
+
+
 def init_db(engine) -> None:
     Base.metadata.create_all(engine)
+    _ensure_branch_columns(engine)
 
 
 def make_session_factory(engine) -> sessionmaker:

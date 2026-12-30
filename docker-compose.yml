@@ -42,6 +42,9 @@ services:
       TZ: Africa/Cairo
     volumes:
       - ./data:/app/data
+      - ./configs:/app/configs:ro
+    # For multi-branch / multi-camera mode, replace command with:
+    # command: ["python", "-m", "src.backend.ingest", "--fleet", "/app/configs/fleet.json", "--watch", "--interval", "5"]
     command:
       - python
       - -m

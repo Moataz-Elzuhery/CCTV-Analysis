@@ -30,6 +30,14 @@ logger = logging.getLogger("remas")
 def parse_args(defaults: Settings) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Remas CCTV people tracking & counting")
     parser.add_argument(
+        "--branch", default=None,
+        help="branch identifier for multi-branch analytics (overrides config/env when passed)",
+    )
+    parser.add_argument(
+        "--camera", default=None,
+        help="camera identifier within the branch (overrides config/env when passed)",
+    )
+    parser.add_argument(
         "--camera-config", type=Path, default=defaults.camera_config,
         help="optional per-camera JSON config (e.g. configs/cameras/cam04.json)",
     )
@@ -109,10 +117,19 @@ def main() -> None:
     if args.camera_config is not None and args.camera_config != defaults.camera_config:
         settings = settings.with_camera_config(args.camera_config)
 
+    # Explicit CLI identity flags always override defaults, env, and camera JSON metadata.
+    identity_updates: dict[str, str] = {}
+    if args.branch is not None:
+        identity_updates["branch_name"] = args.branch
+    if args.camera is not None:
+        identity_updates["camera_name"] = args.camera
+    if identity_updates:
+        settings = replace(settings, **identity_updates)
+
     log_file = setup_logging(settings.log_dir)
     logger.info(
-        "Starting | device=%s | headless=%s | log=%s",
-        settings.device, headless, log_file,
+        "Starting | branch=%s | camera=%s | device=%s | headless=%s | log=%s",
+        settings.branch_name, settings.camera_name, settings.device, headless, log_file,
     )
 
     stop_event = threading.Event()
@@ -132,6 +149,8 @@ def main() -> None:
         staff_classifier = ModelStaffClassifier(
             model=load_yolo_model(settings.staff_classifier_path),
             device=settings.device,
+            threshold=settings.staff_cls_threshold,
+            staff_zone_confirm_frames=settings.staff_zone_confirm_frames,
         )
     ppe_checker = None
     if settings.ppe_model_path is not None:
@@ -139,6 +158,9 @@ def main() -> None:
         ppe_checker = PPEChecker(
             model=load_yolo_model(settings.ppe_model_path),
             device=settings.device,
+            confidence=settings.ppe_confidence,
+            violation_after_s=settings.ppe_violation_after_s,
+            seen_grace_s=settings.ppe_seen_grace_s,
         )
 
     csv_path = settings.output_path.with_suffix(".events.csv")
