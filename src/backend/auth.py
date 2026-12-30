@@ -11,6 +11,7 @@ Usage (create or update a department manager account):
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import secrets
 
@@ -97,16 +98,22 @@ def create_or_update_user(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Create or update a Remas dashboard user")
     parser.add_argument("--username", required=True)
-    parser.add_argument("--password", required=True)
+    parser.add_argument(
+        "--password",
+        default=None,
+        help="password (omit to enter securely via hidden prompt)",
+    )
     parser.add_argument("--department", default="all", choices=VALID_DEPARTMENTS)
     parser.add_argument("--database-url", default=None, help="override DATABASE_URL")
     args = parser.parse_args()
+
+    password = args.password if args.password is not None else getpass.getpass("Password: ")
 
     engine = create_db_engine(args.database_url)
     init_db(engine)
     SessionLocal = make_session_factory(engine)
     with SessionLocal() as session:
-        user = create_or_update_user(session, args.username, args.password, args.department)
+        user = create_or_update_user(session, args.username, password, args.department)
     print(f"Saved user '{user.username}' (department={user.department}, active={user.is_active})")
 
 

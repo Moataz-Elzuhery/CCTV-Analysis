@@ -18,6 +18,7 @@ import numpy as np
 from dotenv import load_dotenv
 
 from src.config import PROJECT_ROOT, Settings
+from src.video_reader import mask_credentials
 
 WINDOW_NAME = "Pick points (click, u=undo, Enter=done, Esc=cancel)"
 MAX_DISPLAY_SIZE = (1280, 720)  # big frames are shrunk to fit small screens
@@ -29,17 +30,20 @@ POINT_COLOR = (0, 0, 255)
 def load_frame(source: str, frame_number: int = 0) -> np.ndarray:
     """Return an image file as-is, or frame `frame_number` of a video/stream."""
     if "://" not in source and not Path(source).is_file():
-        raise FileNotFoundError(f"File not found: {source}")
+        raise FileNotFoundError(f"File not found: {mask_credentials(source)}")
 
     if Path(source).suffix.lower() in IMAGE_SUFFIXES:
-        return cv2.imread(source)
+        frame = cv2.imread(source)
+        if frame is None:
+            raise ValueError(f"Cannot read image: {mask_credentials(source)}")
+        return frame
 
     capture = cv2.VideoCapture(source)
     capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
     success, frame = capture.read()
     capture.release()
     if not success:
-        raise ValueError(f"Cannot read frame {frame_number} from {source}")
+        raise ValueError(f"Cannot read frame {frame_number} from {mask_credentials(source)}")
     return frame
 
 

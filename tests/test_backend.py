@@ -260,3 +260,23 @@ def test_multi_user_rbac_scopes_issues_by_department(tmp_path):
     cs_resp = client.get("/api/issues", auth=("cs_mgr", "cs_pw")).json()
     assert cs_resp["count"] == 1
     assert cs_resp["issues"][0]["department"] == "customer_service"
+
+
+def test_invalid_query_params_return_400_and_dashboard_escapes_html(tmp_path):
+    db_url = f"sqlite:///{(tmp_path / 'sec.db').as_posix()}"
+    occ_csv = _write_sample_csvs(tmp_path)
+
+    engine = create_db_engine(db_url)
+    init_db(engine)
+    SessionLocal = make_session_factory(engine)
+    with SessionLocal() as session:
+        ingest_csv_bundle(session, "cam04", occ_csv)
+
+    client = TestClient(create_app(db_url))
+    assert client.get("/api/live?tz=Invalid/Timezone").status_code == 400
+    assert client.get("/api/summary/daily?tz=Invalid/Timezone").status_code == 400
+    assert client.get("/api/summary/daily?window=bad&days=365").status_code == 400
+
+    html = client.get("/").text
+    assert "function escapeHtml(" in html
+    assert "escapeHtml(r.details || '-')" in html

@@ -9,14 +9,12 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
 from src.config import PROJECT_ROOT
-
-_CREDENTIALS_PATTERN = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
+from src.video_reader import mask_credentials
 
 
 def _resolve_optional_path(raw_value: object, *, field_name: str) -> Path | None:
@@ -36,9 +34,7 @@ def _resolve_source_value(raw_source: str) -> str:
     return str(candidate if candidate.is_absolute() else PROJECT_ROOT / candidate)
 
 
-def redact_source(source: str) -> str:
-    """Mask embedded credentials in stream URLs (e.g. `rtsp://user:pass@ip` -> `rtsp://***@ip`)."""
-    return _CREDENTIALS_PATTERN.sub(r"\1***@", source)
+redact_source = mask_credentials
 
 
 @dataclass(frozen=True)

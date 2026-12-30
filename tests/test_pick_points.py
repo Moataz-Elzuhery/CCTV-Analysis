@@ -42,3 +42,10 @@ def test_render_returns_preview_sized_image():
 def test_missing_file_gives_clear_error(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_frame(str(tmp_path / "nope.mp4"))
+
+
+def test_corrupt_image_raises_value_error(tmp_path):
+    bad_img = tmp_path / "corrupt.jpg"
+    bad_img.write_bytes(b"not-a-valid-image")
+    with pytest.raises(ValueError, match="Cannot read image"):
+        load_frame(str(bad_img))

@@ -379,3 +379,29 @@ def test_simultaneous_ppe_violations_with_distinct_details_are_both_stored(tmp_p
 
     assert first.issues == 2
     assert second.issues == 0
+
+
+def test_legacy_unique_constraint_without_branch_logs_warning(tmp_path, caplog):
+    import logging
+
+    db_url = f"sqlite:///{(tmp_path / 'legacy_uq.db').as_posix()}"
+    engine = create_db_engine(db_url)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE occupancy_samples ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "camera VARCHAR(64), "
+                "timestamp DATETIME, "
+                "time_s FLOAT, "
+                "customers INTEGER, "
+                "staff INTEGER, "
+                "CONSTRAINT uq_occupancy_cam_ts UNIQUE (camera, timestamp)"
+                ")"
+            )
+        )
+
+    with caplog.at_level(logging.WARNING, logger="src.backend.db"):
+        init_db(engine)
+
+    assert any("does not include 'branch'" in rec.message for rec in caplog.records)

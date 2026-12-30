@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.backend.db import (
@@ -416,6 +416,7 @@ def main() -> None:
     parser.add_argument("--events", type=Path, default=None)
     parser.add_argument("--dwell", type=Path, default=None)
     parser.add_argument("--crossings", type=Path, default=None)
+    parser.add_argument("--issues", type=Path, default=None)
     parser.add_argument("--database-url", default=None, help="override DATABASE_URL")
     parser.add_argument(
         "--state-file",
@@ -451,45 +452,51 @@ def main() -> None:
             signal.signal(signal.SIGTERM, _stop)
 
     while True:
-        with SessionLocal() as session:
-            if args.fleet is not None:
-                specs = load_fleet_config(args.fleet, branch_filter=args.branch_filter)
-                fleet_stats = ingest_fleet(session, specs, state_path=state_path)
-                total_new = sum(
-                    s.occupancy + s.events + s.dwell + s.crossings + s.issues
-                    for s in fleet_stats.values()
-                )
-                if total_new > 0 or not args.watch:
-                    for cam_id, stats in fleet_stats.items():
+        try:
+            with SessionLocal() as session:
+                if args.fleet is not None:
+                    specs = load_fleet_config(args.fleet, branch_filter=args.branch_filter)
+                    fleet_stats = ingest_fleet(session, specs, state_path=state_path)
+                    total_new = sum(
+                        s.occupancy + s.events + s.dwell + s.crossings + s.issues
+                        for s in fleet_stats.values()
+                    )
+                    if total_new > 0 or not args.watch:
+                        for cam_id, stats in fleet_stats.items():
+                            print(
+                                f"Ingested ({cam_id}) -> occupancy={stats.occupancy} | "
+                                f"events={stats.events} | dwell={stats.dwell} | "
+                                f"crossings={stats.crossings} | issues={stats.issues}",
+                                flush=True,
+                            )
+                        if not fleet_stats:
+                            print("No fleet occupancy CSV files found yet.", flush=True)
+                else:
+                    stats = ingest_csv_bundle(
+                        session,
+                        args.camera,
+                        args.occupancy,
+                        branch=args.branch,
+                        events_csv=args.events,
+                        dwell_csv=args.dwell,
+                        crossings_csv=args.crossings,
+                        issues_csv=args.issues,
+                        state_path=state_path,
+                    )
+                    total_new = (
+                        stats.occupancy + stats.events + stats.dwell + stats.crossings + stats.issues
+                    )
+                    if total_new > 0 or not args.watch:
                         print(
-                            f"Ingested ({cam_id}) -> occupancy={stats.occupancy} | "
+                            f"Ingested ({args.branch}/{args.camera}) -> occupancy={stats.occupancy} | "
                             f"events={stats.events} | dwell={stats.dwell} | "
                             f"crossings={stats.crossings} | issues={stats.issues}",
                             flush=True,
                         )
-                    if not fleet_stats:
-                        print("No fleet occupancy CSV files found yet.", flush=True)
-            else:
-                stats = ingest_csv_bundle(
-                    session,
-                    args.camera,
-                    args.occupancy,
-                    branch=args.branch,
-                    events_csv=args.events,
-                    dwell_csv=args.dwell,
-                    crossings_csv=args.crossings,
-                    state_path=state_path,
-                )
-                total_new = (
-                    stats.occupancy + stats.events + stats.dwell + stats.crossings + stats.issues
-                )
-                if total_new > 0 or not args.watch:
-                    print(
-                        f"Ingested ({args.branch}/{args.camera}) -> occupancy={stats.occupancy} | "
-                        f"events={stats.events} | dwell={stats.dwell} | "
-                        f"crossings={stats.crossings} | issues={stats.issues}",
-                        flush=True,
-                    )
+        except (OSError, SQLAlchemyError) as exc:
+            if not args.watch:
+                raise
+            logger.warning("Transient ingest error (will retry in %.1fs): %s", args.interval, exc)
         if not args.watch or stop_event.wait(max(0.5, args.interval)):
             break
 

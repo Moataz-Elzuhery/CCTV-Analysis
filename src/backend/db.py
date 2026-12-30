@@ -7,8 +7,8 @@ Set `DATABASE_URL` in `.env`:
 
 from __future__ import annotations
 
+import logging
 import os
-from pathlib import Path
 
 from sqlalchemy import (
     Boolean,
@@ -25,6 +25,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from src.config import PROJECT_ROOT
 
+logger = logging.getLogger(__name__)
 DEFAULT_SQLITE_PATH = PROJECT_ROOT / "data" / "output" / "remas.db"
 
 
@@ -181,7 +182,7 @@ _ANALYTICS_TABLES = (
 
 
 def _ensure_branch_columns(engine) -> None:
-    """Safely add `branch` column to pre-existing single-branch databases."""
+    """Safely add `branch` column to pre-existing single-branch databases and warn on legacy constraints."""
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())
     with engine.begin() as conn:
@@ -196,6 +197,16 @@ def _ensure_branch_columns(engine) -> None:
                         "ADD COLUMN branch VARCHAR(64) NOT NULL DEFAULT 'default'"
                     )
                 )
+            for uq in inspector.get_unique_constraints(table_name):
+                uq_cols = uq.get("column_names") or []
+                if uq_cols and "branch" not in uq_cols:
+                    logger.warning(
+                        "Legacy unique constraint %r on '%s' (%s) does not include 'branch'. "
+                        "Recreate or migrate the database before ingesting identical camera names across branches.",
+                        uq.get("name"),
+                        table_name,
+                        uq_cols,
+                    )
 
 
 def init_db(engine) -> None:
