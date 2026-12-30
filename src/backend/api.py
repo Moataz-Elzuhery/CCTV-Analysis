@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from sqlalchemy import desc, select
+from sqlalchemy import and_, desc, func, select
 from sqlalchemy.orm import Session
 
 from src.backend.auth import verify_password
@@ -284,28 +284,33 @@ def create_app(
                 "exits": row.exits,
             }
 
-        # Aggregate latest sample per (branch, camera) across the branch or entire fleet.
-        pair_stmt = select(OccupancyRecord.branch, OccupancyRecord.camera).distinct()
+        # Single grouped-max query: fetch latest sample per (branch, camera) without N+1.
+        latest_subq = (
+            select(
+                OccupancyRecord.branch.label("branch"),
+                OccupancyRecord.camera.label("camera"),
+                func.max(OccupancyRecord.timestamp).label("max_ts"),
+            )
+            .group_by(OccupancyRecord.branch, OccupancyRecord.camera)
+        )
         if branch:
-            pair_stmt = pair_stmt.where(OccupancyRecord.branch == branch)
-        pairs = sorted(db.execute(pair_stmt).all())
-        if not pairs:
-            return {"branch": branch, "camera": None, "has_data": False}
+            latest_subq = latest_subq.where(OccupancyRecord.branch == branch)
+        latest_subq = latest_subq.subquery()
 
-        latest_rows: list[OccupancyRecord] = []
-        for pair_branch, pair_camera in pairs:
-            row = db.scalars(
+        latest_rows = list(
+            db.scalars(
                 select(OccupancyRecord)
-                .where(
-                    OccupancyRecord.branch == pair_branch,
-                    OccupancyRecord.camera == pair_camera,
+                .join(
+                    latest_subq,
+                    and_(
+                        OccupancyRecord.branch == latest_subq.c.branch,
+                        OccupancyRecord.camera == latest_subq.c.camera,
+                        OccupancyRecord.timestamp == latest_subq.c.max_ts,
+                    ),
                 )
-                .order_by(desc(OccupancyRecord.timestamp))
-                .limit(1)
-            ).first()
-            if row is not None:
-                latest_rows.append(row)
-
+                .order_by(OccupancyRecord.branch, OccupancyRecord.camera)
+            ).all()
+        )
         if not latest_rows:
             return {"branch": branch, "camera": None, "has_data": False}
 
@@ -720,12 +725,13 @@ DASHBOARD_HTML = """<!doctype html>
         if (branchSel.value) params.push(`branch=${encodeURIComponent(branchSel.value)}`);
         if (camSel.value) params.push(`camera=${encodeURIComponent(camSel.value)}`);
         const q = params.length ? `?${params.join('&')}` : '';
-        const qs = `?window=${winSel.value}${params.length ? '&' + params.join('&') : ''}`;
+        const qDays = `?days=2${params.length ? '&' + params.join('&') : ''}`;
+        const qs = `?window=${winSel.value}&days=2${params.length ? '&' + params.join('&') : ''}`;
         const [me, live, summary, hourly, issues] = await Promise.all([
           fetchJson('/api/me'),
           fetchJson('/api/live' + q),
           fetchJson('/api/summary/daily' + qs),
-          fetchJson('/api/hourly' + q),
+          fetchJson('/api/hourly' + qDays),
           fetchJson('/api/issues' + q),
         ]);
 

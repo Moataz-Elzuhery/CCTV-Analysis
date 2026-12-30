@@ -33,7 +33,10 @@ def load_frame(source: str, frame_number: int = 0) -> np.ndarray:
         raise FileNotFoundError(f"File not found: {mask_credentials(source)}")
 
     if Path(source).suffix.lower() in IMAGE_SUFFIXES:
-        return cv2.imread(source)
+        frame = cv2.imread(source)
+        if frame is None:
+            raise ValueError(f"Cannot read image: {mask_credentials(source)}")
+        return frame
 
     capture = cv2.VideoCapture(source)
     capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
