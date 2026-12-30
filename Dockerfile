@@ -14,9 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt requirements-backend.txt ./
+COPY requirements-backend.txt ./
 RUN pip install --no-cache-dir -r requirements-backend.txt \
-    && pip install --no-cache-dir psycopg[binary] pandas==3.1.2
+    && pip install --no-cache-dir "psycopg[binary]>=3.2,<4" pandas==3.1.2 python-dotenv==1.2.5
 
 COPY src/ ./src/
 COPY tools/ ./tools/
