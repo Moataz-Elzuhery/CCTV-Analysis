@@ -10,6 +10,7 @@ import logging
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
@@ -17,6 +18,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import and_, desc, func, select
 from sqlalchemy.orm import Session
 
@@ -35,6 +37,10 @@ from src.backend.db import (
 from tools.report import DEFAULT_TZ, build_report
 
 logger = logging.getLogger(__name__)
+
+DASHBOARD_DIR = Path(__file__).resolve().parent.parent / "dashboard"
+DASHBOARD_INDEX_PATH = DASHBOARD_DIR / "index.html"
+DASHBOARD_STATIC_DIR = DASHBOARD_DIR / "static"
 
 
 def _validate_tz(tz_name: str) -> ZoneInfo:
@@ -214,6 +220,7 @@ def create_app(
         return {"username": auth_user, "department": "all"}
 
     fastapi_app = FastAPI(title="Remas CCTV Analytics API", version="0.7.0")
+    fastapi_app.mount("/static", StaticFiles(directory=DASHBOARD_STATIC_DIR), name="static")
 
     @fastapi_app.get("/health")
     def health():
@@ -495,281 +502,10 @@ def create_app(
 
     @fastapi_app.get("/", response_class=HTMLResponse, dependencies=[Depends(get_current_user)])
     def dashboard():
-        return DASHBOARD_HTML
+        return DASHBOARD_INDEX_PATH.read_text(encoding="utf-8")
 
     return fastapi_app
 
-
-DASHBOARD_HTML = """<!doctype html>
-<html lang="ar" dir="rtl">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Remas CCTV Analytics — لوحة التحكم</title>
-  <style>
-    :root {
-      --bg: #0f172a; --card: #1e293b; --border: #334155;
-      --text: #f1f5f9; --muted: #94a3b8;
-      --accent: #38bdf8; --green: #22c55e; --amber: #f59e0b; --purple: #a78bfa;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; font-family: "Segoe UI", Tahoma, sans-serif;
-      background: var(--bg); color: var(--text); padding: 24px;
-    }
-    .header {
-      display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
-      justify-content: space-between; margin-bottom: 24px;
-    }
-    h1 { margin: 0; font-size: 22px; }
-    .controls { display: flex; gap: 10px; align-items: center; }
-    select, button {
-      background: var(--card); color: var(--text); border: 1px solid var(--border);
-      padding: 8px 14px; border-radius: 8px; font-size: 14px; cursor: pointer;
-    }
-    button:hover { border-color: var(--accent); }
-    .kpis {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 14px; margin-bottom: 24px;
-    }
-    .card {
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 12px; padding: 18px;
-    }
-    .kpi-label { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
-    .kpi-value { font-size: 28px; font-weight: 700; }
-    .kpi-sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
-    .section-title { margin: 0 0 14px; font-size: 16px; color: var(--accent); }
-    .bars { display: flex; align-items: flex-end; gap: 10px; height: 180px; padding-top: 12px; }
-    .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 36px; }
-    .bar-val { font-size: 12px; color: var(--text); }
-    .bar {
-      width: 100%; max-width: 56px; border-radius: 6px 6px 0 0;
-      background: linear-gradient(180deg, var(--accent), #0284c7); min-height: 4px;
-    }
-    .bar-lbl { font-size: 11px; color: var(--muted); direction: ltr; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { padding: 10px 8px; text-align: right; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; }
-    .empty { color: var(--muted); text-align: center; padding: 28px; }
-    .grid-2 { display: grid; grid-template-columns: 1fr; gap: 16px; }
-    @media (min-width: 960px) { .grid-2 { grid-template-columns: 1fr 1fr; } }
-    .status { font-size: 12px; color: var(--green); }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div>
-      <h1>لوحة تحليل الكاميرات — Remas CCTV</h1>
-      <div id="status" class="status">جارٍ التحميل...</div>
-    </div>
-    <div class="controls">
-      <select id="branchSelect"><option value="">كل الفروع</option></select>
-      <select id="cameraSelect"><option value="">كل الكاميرات</option></select>
-      <select id="windowSelect">
-        <option value="24h">يومي (24 ساعة)</option>
-        <option value="12h">شيفت (12 ساعة)</option>
-      </select>
-      <button id="refreshBtn">تحديث الآن</button>
-    </div>
-  </div>
-
-  <div class="kpis">
-    <div class="card">
-      <div class="kpi-label">الزبائن الآن</div>
-      <div id="kpiLiveCust" class="kpi-value" style="color:var(--green)">-</div>
-      <div id="kpiLiveTime" class="kpi-sub">-</div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">أعلى ذروة (Peak)</div>
-      <div id="kpiPeakCust" class="kpi-value" style="color:var(--amber)">-</div>
-      <div id="kpiPeakHour" class="kpi-sub">-</div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">الموظفين الآن</div>
-      <div id="kpiLiveStaff" class="kpi-value" style="color:var(--accent)">-</div>
-      <div id="kpiAvgStaff" class="kpi-sub">-</div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">متوسط مدة البقاء</div>
-      <div id="kpiDwellAvg" class="kpi-value" style="color:var(--purple)">-</div>
-      <div id="kpiDwellMax" class="kpi-sub">-</div>
-    </div>
-  </div>
-
-  <div class="grid-2">
-    <div class="card">
-      <h2 class="section-title">ساعات الذروة (متوسط الزبائن)</h2>
-      <div id="hourlyChart" class="bars"><div class="empty">لا توجد بيانات بعد</div></div>
-    </div>
-    <div class="card">
-      <h2 class="section-title">ملخص الفترات</h2>
-      <div id="summaryTable"><div class="empty">لا توجد بيانات بعد</div></div>
-    </div>
-  </div>
-
-  <div class="card" style="margin-top:16px">
-    <h2 class="section-title">المشكلات والتنبيهات التشغيلية</h2>
-    <div id="issuesTable"><div class="empty">لا توجد مشكلات مسجّلة</div></div>
-  </div>
-
-  <script>
-    const branchSel = document.getElementById('branchSelect');
-    const camSel = document.getElementById('cameraSelect');
-    const winSel = document.getElementById('windowSelect');
-    const statusEl = document.getElementById('status');
-
-    function escapeHtml(value) {
-      return String(value ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-    }
-
-    async function fetchJson(url) {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
-    }
-
-    async function loadBranches() {
-      const data = await fetchJson('/api/branches');
-      const current = branchSel.value;
-      branchSel.innerHTML = '<option value="">كل الفروع</option>';
-      for (const b of data.branches) {
-        const opt = document.createElement('option');
-        opt.value = b; opt.textContent = b;
-        branchSel.appendChild(opt);
-      }
-      if (data.branches.includes(current)) branchSel.value = current;
-    }
-
-    async function loadCameras() {
-      const branchQuery = branchSel.value ? `?branch=${encodeURIComponent(branchSel.value)}` : '';
-      const data = await fetchJson('/api/cameras' + branchQuery);
-      const current = camSel.value;
-      camSel.innerHTML = '<option value="">كل الكاميرات</option>';
-      for (const cam of data.cameras) {
-        const opt = document.createElement('option');
-        opt.value = cam; opt.textContent = cam;
-        camSel.appendChild(opt);
-      }
-      if (data.cameras.includes(current)) camSel.value = current;
-    }
-
-    function renderBars(rows) {
-      const el = document.getElementById('hourlyChart');
-      if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد بيانات بعد</div>'; return; }
-      const maxVal = Math.max(...rows.map(r => r.customers_avg || 0), 1);
-      el.innerHTML = rows.map(r => {
-        const val = r.customers_avg ?? 0;
-        const pct = Math.max(4, Math.round((val / maxVal) * 140));
-        const hour = (r.hour || '').slice(11, 16) || r.hour;
-        return `<div class="bar-col">
-          <div class="bar-val">${escapeHtml(val)}</div>
-          <div class="bar" style="height:${pct}px" title="الذروة: ${escapeHtml(r.customers_peak ?? '-')}"></div>
-          <div class="bar-lbl">${escapeHtml(hour)}</div>
-        </div>`;
-      }).join('');
-    }
-
-    function renderSummary(rows) {
-      const el = document.getElementById('summaryTable');
-      if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد بيانات بعد</div>'; return; }
-      const trs = rows.map(r => `<tr>
-        <td style="direction:ltr">${escapeHtml((r.window_start || '').slice(0, 16).replace('T', ' '))}</td>
-        <td>${escapeHtml(r.customers_avg ?? '-')}</td>
-        <td>${escapeHtml(r.customers_peak ?? '-')}</td>
-        <td style="direction:ltr">${escapeHtml(r.peak_hour ?? '-')}</td>
-        <td>${escapeHtml(r.staff_avg ?? '-')}</td>
-        <td>${escapeHtml(r.dwell_avg_s != null ? r.dwell_avg_s + 's' : '-')}</td>
-        <td>${escapeHtml(r.entries ?? '-')}</td>
-      </tr>`).join('');
-      el.innerHTML = `<table>
-        <thead><tr>
-          <th>الفترة</th><th>متوسط الزبائن</th><th>الذروة</th>
-          <th>ساعة الذروة</th><th>متوسط الموظفين</th><th>متوسط البقاء</th><th>الداخلين</th>
-        </tr></thead>
-        <tbody>${trs}</tbody>
-      </table>`;
-    }
-
-    function renderIssues(rows) {
-      const el = document.getElementById('issuesTable');
-      if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد مشكلات مسجّلة</div>'; return; }
-      const trs = rows.map(r => {
-        const badgeColor = r.severity === 'critical' ? '#ef4444' : '#f59e0b';
-        return `<tr>
-          <td style="direction:ltr">${escapeHtml((r.started_at || '').slice(0, 19).replace('T', ' '))}</td>
-          <td style="direction:ltr">${escapeHtml(r.branch || 'default')} / ${escapeHtml(r.camera)}</td>
-          <td><span style="color:${badgeColor};font-weight:600">${escapeHtml(r.severity)}</span></td>
-          <td>${escapeHtml(r.department)}</td>
-          <td>${escapeHtml(r.issue_type)}</td>
-          <td>${escapeHtml(r.duration_s)}s</td>
-          <td>${escapeHtml(r.details || '-')}</td>
-        </tr>`;
-      }).join('');
-      el.innerHTML = `<table>
-        <thead><tr>
-          <th>الوقت</th><th>الفرع / الكاميرا</th><th>الخطورة</th><th>القسم</th><th>النوع</th><th>المدة</th><th>التفاصيل</th>
-        </tr></thead>
-        <tbody>${trs}</tbody>
-      </table>`;
-    }
-
-    async function refresh() {
-      try {
-        const params = [];
-        if (branchSel.value) params.push(`branch=${encodeURIComponent(branchSel.value)}`);
-        if (camSel.value) params.push(`camera=${encodeURIComponent(camSel.value)}`);
-        const q = params.length ? `?${params.join('&')}` : '';
-        const qDays = `?days=2${params.length ? '&' + params.join('&') : ''}`;
-        const qs = `?window=${winSel.value}&days=2${params.length ? '&' + params.join('&') : ''}`;
-        const [me, live, summary, hourly, issues] = await Promise.all([
-          fetchJson('/api/me'),
-          fetchJson('/api/live' + q),
-          fetchJson('/api/summary/daily' + qs),
-          fetchJson('/api/hourly' + qDays),
-          fetchJson('/api/issues' + q),
-        ]);
-
-        if (live.has_data) {
-          document.getElementById('kpiLiveCust').textContent = live.customers;
-          document.getElementById('kpiLiveStaff').textContent = live.staff;
-          const tsText = (live.timestamp || '').slice(0, 19).replace('T', ' ');
-          document.getElementById('kpiLiveTime').textContent = live.cameras_reporting > 1
-            ? `${tsText} (${live.cameras_reporting} كاميرات)`
-            : tsText;
-        }
-        const latest = summary.rows[summary.rows.length - 1];
-        if (latest) {
-          document.getElementById('kpiPeakCust').textContent = latest.customers_peak ?? '-';
-          document.getElementById('kpiPeakHour').textContent = latest.peak_hour ? `ساعة الذروة: ${latest.peak_hour}` : '-';
-          document.getElementById('kpiAvgStaff').textContent = latest.staff_avg != null ? `المتوسط: ${latest.staff_avg}` : '-';
-          document.getElementById('kpiDwellAvg').textContent = latest.dwell_avg_s != null ? `${latest.dwell_avg_s}s` : '-';
-          document.getElementById('kpiDwellMax').textContent = latest.dwell_max_s != null ? `الأطول: ${latest.dwell_max_s}s` : '-';
-        }
-        renderBars(hourly.rows);
-        renderSummary(summary.rows);
-        renderIssues(issues.issues || []);
-        statusEl.textContent = `المستخدم: ${me.username} (${me.department}) | آخر تحديث: ${new Date().toLocaleTimeString('ar-EG')}`;
-      } catch (err) {
-        statusEl.textContent = 'خطأ في التحديث: ' + err.message;
-      }
-    }
-
-    branchSel.addEventListener('change', async () => { camSel.value = ''; await loadCameras(); await refresh(); });
-    camSel.addEventListener('change', refresh);
-    winSel.addEventListener('change', refresh);
-    document.getElementById('refreshBtn').addEventListener('click', async () => { await loadBranches(); await loadCameras(); await refresh(); });
-    loadBranches().then(loadCameras).then(refresh);
-    setInterval(refresh, 15000);
-  </script>
-</body>
-</html>
-"""
 
 load_dotenv(PROJECT_ROOT / ".env")
 app = create_app()

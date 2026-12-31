@@ -277,6 +277,17 @@ def test_invalid_query_params_return_400_and_dashboard_escapes_html(tmp_path):
     assert client.get("/api/summary/daily?tz=Invalid/Timezone").status_code == 400
     assert client.get("/api/summary/daily?window=bad&days=365").status_code == 400
 
-    html = client.get("/").text
-    assert "function escapeHtml(" in html
-    assert "escapeHtml(r.details || '-')" in html
+    html_resp = client.get("/")
+    assert html_resp.status_code == 200
+    assert "/static/styles.css" in html_resp.text
+    assert "/static/app.js" in html_resp.text
+
+    css_resp = client.get("/static/styles.css")
+    assert css_resp.status_code == 200
+
+    app_js = client.get("/static/app.js")
+    assert app_js.status_code == 200
+    assert "function escapeHtml(" in app_js.text
+    assert "escapeHtml(r.details || '-')" in app_js.text
+
+    assert client.get("/static/index.html").status_code == 404
