@@ -1,10 +1,19 @@
-const branchSel = document.getElementById('branchSelect');
-const camSel = document.getElementById('cameraSelect');
-const winSel = document.getElementById('windowSelect');
-const statusEl = document.getElementById('status');
+// Dashboard polling & chart rendering constants
+const REFRESH_INTERVAL_MS = 15000;
+const LOOKBACK_DAYS = 2;
+const MAX_BAR_HEIGHT_PX = 140;
+const MIN_BAR_HEIGHT_PX = 4;
 
-function escapeHtml(value) {
-  return String(value ?? '')
+// Cached DOM controls
+const branchSelect = document.getElementById('branchSelect');
+const cameraSelect = document.getElementById('cameraSelect');
+const windowSelect = document.getElementById('windowSelect');
+const refreshButton = document.getElementById('refreshBtn');
+const statusBanner = document.getElementById('status');
+
+// Escape untrusted text before inserting into HTML template strings
+function escapeHtml(rawValue) {
+  return String(rawValue ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -12,141 +21,249 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+// Fetch a JSON endpoint and throw on non-2xx responses
 async function fetchJson(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return response.json();
 }
 
+// Build a URL query string including active branch/camera filters
+function buildQueryString(extraParams = {}) {
+  const searchParams = new URLSearchParams();
+  for (const [paramKey, paramValue] of Object.entries(extraParams)) {
+    if (paramValue !== undefined && paramValue !== null && paramValue !== '') {
+      searchParams.set(paramKey, String(paramValue));
+    }
+  }
+  if (branchSelect.value) {
+    searchParams.set('branch', branchSelect.value);
+  }
+  if (cameraSelect.value) {
+    searchParams.set('camera', cameraSelect.value);
+  }
+  const serialized = searchParams.toString();
+  return serialized ? `?${serialized}` : '';
+}
+
+// Replace a <select> menu's options while preserving the current selection if still valid
+function populateSelect(selectElement, optionValues, defaultLabel) {
+  const previousValue = selectElement.value;
+  selectElement.innerHTML = `<option value="">${escapeHtml(defaultLabel)}</option>`;
+  for (const optionValue of optionValues) {
+    const optionElement = document.createElement('option');
+    optionElement.value = optionValue;
+    optionElement.textContent = optionValue;
+    selectElement.appendChild(optionElement);
+  }
+  if (optionValues.includes(previousValue)) {
+    selectElement.value = previousValue;
+  }
+}
+
+// Load available branches into the branch filter dropdown
 async function loadBranches() {
-  const data = await fetchJson('/api/branches');
-  const current = branchSel.value;
-  branchSel.innerHTML = '<option value="">كل الفروع</option>';
-  for (const b of data.branches) {
-    const opt = document.createElement('option');
-    opt.value = b; opt.textContent = b;
-    branchSel.appendChild(opt);
-  }
-  if (data.branches.includes(current)) branchSel.value = current;
+  const branchesData = await fetchJson('/api/branches');
+  populateSelect(branchSelect, branchesData.branches, 'كل الفروع');
 }
 
+// Load cameras for the selected branch into the camera filter dropdown
 async function loadCameras() {
-  const branchQuery = branchSel.value ? `?branch=${encodeURIComponent(branchSel.value)}` : '';
-  const data = await fetchJson('/api/cameras' + branchQuery);
-  const current = camSel.value;
-  camSel.innerHTML = '<option value="">كل الكاميرات</option>';
-  for (const cam of data.cameras) {
-    const opt = document.createElement('option');
-    opt.value = cam; opt.textContent = cam;
-    camSel.appendChild(opt);
-  }
-  if (data.cameras.includes(current)) camSel.value = current;
+  const branchQuery = branchSelect.value
+    ? `?branch=${encodeURIComponent(branchSelect.value)}`
+    : '';
+  const camerasData = await fetchJson(`/api/cameras${branchQuery}`);
+  populateSelect(cameraSelect, camerasData.cameras, 'كل الكاميرات');
 }
 
-function renderBars(rows) {
-  const el = document.getElementById('hourlyChart');
-  if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد بيانات بعد</div>'; return; }
-  const maxVal = Math.max(...rows.map(r => r.customers_avg || 0), 1);
-  el.innerHTML = rows.map(r => {
-    const val = r.customers_avg ?? 0;
-    const pct = Math.max(4, Math.round((val / maxVal) * 140));
-    const hour = (r.hour || '').slice(11, 16) || r.hour;
-    return `<div class="bar-col">
-      <div class="bar-val">${escapeHtml(val)}</div>
-      <div class="bar" style="height:${pct}px" title="الذروة: ${escapeHtml(r.customers_peak ?? '-')}"></div>
-      <div class="bar-lbl">${escapeHtml(hour)}</div>
+// Render the hourly average customer bar chart
+function renderHourlyChart(hourlyRows) {
+  const chartContainer = document.getElementById('hourlyChart');
+  if (!hourlyRows.length) {
+    chartContainer.innerHTML = '<div class="empty-state">لا توجد بيانات بعد</div>';
+    return;
+  }
+
+  const maxAverage = Math.max(...hourlyRows.map(hourRow => hourRow.customers_avg || 0), 1);
+  chartContainer.innerHTML = hourlyRows.map(hourRow => {
+    const averageCustomers = hourRow.customers_avg ?? 0;
+    const barHeightPx = Math.max(
+      MIN_BAR_HEIGHT_PX,
+      Math.round((averageCustomers / maxAverage) * MAX_BAR_HEIGHT_PX),
+    );
+    const hourLabel = (hourRow.hour || '').slice(11, 16) || hourRow.hour;
+
+    return `<div class="bar-column">
+      <div class="bar-value">${escapeHtml(averageCustomers)}</div>
+      <div class="bar" style="height:${barHeightPx}px" title="الذروة: ${escapeHtml(hourRow.customers_peak ?? '-')}"></div>
+      <div class="bar-label">${escapeHtml(hourLabel)}</div>
     </div>`;
   }).join('');
 }
 
-function renderSummary(rows) {
-  const el = document.getElementById('summaryTable');
-  if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد بيانات بعد</div>'; return; }
-  const trs = rows.map(r => `<tr>
-    <td style="direction:ltr">${escapeHtml((r.window_start || '').slice(0, 16).replace('T', ' '))}</td>
-    <td>${escapeHtml(r.customers_avg ?? '-')}</td>
-    <td>${escapeHtml(r.customers_peak ?? '-')}</td>
-    <td style="direction:ltr">${escapeHtml(r.peak_hour ?? '-')}</td>
-    <td>${escapeHtml(r.staff_avg ?? '-')}</td>
-    <td>${escapeHtml(r.dwell_avg_s != null ? r.dwell_avg_s + 's' : '-')}</td>
-    <td>${escapeHtml(r.entries ?? '-')}</td>
-  </tr>`).join('');
-  el.innerHTML = `<table>
-    <thead><tr>
-      <th>الفترة</th><th>متوسط الزبائن</th><th>الذروة</th>
-      <th>ساعة الذروة</th><th>متوسط الموظفين</th><th>متوسط البقاء</th><th>الداخلين</th>
-    </tr></thead>
-    <tbody>${trs}</tbody>
-  </table>`;
-}
+// Render the daily/shift summary table
+function renderSummaryTable(summaryRows) {
+  const tableContainer = document.getElementById('summaryTable');
+  if (!summaryRows.length) {
+    tableContainer.innerHTML = '<div class="empty-state">لا توجد بيانات بعد</div>';
+    return;
+  }
 
-function renderIssues(rows) {
-  const el = document.getElementById('issuesTable');
-  if (!rows.length) { el.innerHTML = '<div class="empty">لا توجد مشكلات مسجّلة</div>'; return; }
-  const trs = rows.map(r => {
-    const badgeColor = r.severity === 'critical' ? '#ef4444' : '#f59e0b';
+  const tableRowsHtml = summaryRows.map(periodRow => {
+    const periodStart = (periodRow.window_start || '').slice(0, 16).replace('T', ' ');
+    const averageDwellText = periodRow.dwell_avg_s != null ? `${periodRow.dwell_avg_s}s` : '-';
+
     return `<tr>
-      <td style="direction:ltr">${escapeHtml((r.started_at || '').slice(0, 19).replace('T', ' '))}</td>
-      <td style="direction:ltr">${escapeHtml(r.branch || 'default')} / ${escapeHtml(r.camera)}</td>
-      <td><span style="color:${badgeColor};font-weight:600">${escapeHtml(r.severity)}</span></td>
-      <td>${escapeHtml(r.department)}</td>
-      <td>${escapeHtml(r.issue_type)}</td>
-      <td>${escapeHtml(r.duration_s)}s</td>
-      <td>${escapeHtml(r.details || '-')}</td>
+      <td class="ltr-cell">${escapeHtml(periodStart)}</td>
+      <td>${escapeHtml(periodRow.customers_avg ?? '-')}</td>
+      <td>${escapeHtml(periodRow.customers_peak ?? '-')}</td>
+      <td class="ltr-cell">${escapeHtml(periodRow.peak_hour ?? '-')}</td>
+      <td>${escapeHtml(periodRow.staff_avg ?? '-')}</td>
+      <td>${escapeHtml(averageDwellText)}</td>
+      <td>${escapeHtml(periodRow.entries ?? '-')}</td>
     </tr>`;
   }).join('');
-  el.innerHTML = `<table>
-    <thead><tr>
-      <th>الوقت</th><th>الفرع / الكاميرا</th><th>الخطورة</th><th>القسم</th><th>النوع</th><th>المدة</th><th>التفاصيل</th>
-    </tr></thead>
-    <tbody>${trs}</tbody>
+
+  tableContainer.innerHTML = `<table>
+    <thead>
+      <tr>
+        <th>الفترة</th>
+        <th>متوسط الزبائن</th>
+        <th>الذروة</th>
+        <th>ساعة الذروة</th>
+        <th>متوسط الموظفين</th>
+        <th>متوسط البقاء</th>
+        <th>الداخلين</th>
+      </tr>
+    </thead>
+    <tbody>${tableRowsHtml}</tbody>
   </table>`;
 }
 
-async function refresh() {
+// Render the operational & food-safety issues table
+function renderIssuesTable(issueRows) {
+  const tableContainer = document.getElementById('issuesTable');
+  if (!issueRows.length) {
+    tableContainer.innerHTML = '<div class="empty-state">لا توجد مشكلات مسجّلة</div>';
+    return;
+  }
+
+  const tableRowsHtml = issueRows.map(issueRow => {
+    const severityClass = issueRow.severity === 'critical'
+      ? 'severity-badge--critical'
+      : 'severity-badge--warning';
+    const startedAtText = (issueRow.started_at || '').slice(0, 19).replace('T', ' ');
+    const branchLabel = issueRow.branch || 'default';
+
+    return `<tr>
+      <td class="ltr-cell">${escapeHtml(startedAtText)}</td>
+      <td class="ltr-cell">${escapeHtml(branchLabel)} / ${escapeHtml(issueRow.camera)}</td>
+      <td><span class="severity-badge ${severityClass}">${escapeHtml(issueRow.severity)}</span></td>
+      <td>${escapeHtml(issueRow.department)}</td>
+      <td>${escapeHtml(issueRow.issue_type)}</td>
+      <td>${escapeHtml(issueRow.duration_s)}s</td>
+      <td>${escapeHtml(issueRow.details || '-')}</td>
+    </tr>`;
+  }).join('');
+
+  tableContainer.innerHTML = `<table>
+    <thead>
+      <tr>
+        <th>الوقت</th>
+        <th>الفرع / الكاميرا</th>
+        <th>الخطورة</th>
+        <th>القسم</th>
+        <th>النوع</th>
+        <th>المدة</th>
+        <th>التفاصيل</th>
+      </tr>
+    </thead>
+    <tbody>${tableRowsHtml}</tbody>
+  </table>`;
+}
+
+// Update live customer and staff KPI cards
+function updateLiveKpis(liveData) {
+  if (!liveData.has_data) {
+    return;
+  }
+  document.getElementById('kpiLiveCust').textContent = liveData.customers;
+  document.getElementById('kpiLiveStaff').textContent = liveData.staff;
+  const formattedTimestamp = (liveData.timestamp || '').slice(0, 19).replace('T', ' ');
+  document.getElementById('kpiLiveTime').textContent = liveData.cameras_reporting > 1
+    ? `${formattedTimestamp} (${liveData.cameras_reporting} كاميرات)`
+    : formattedTimestamp;
+}
+
+// Update peak, average staff, and dwell-time KPI cards from the latest period
+function updateSummaryKpis(summaryRows) {
+  const latestPeriod = summaryRows[summaryRows.length - 1];
+  if (!latestPeriod) {
+    return;
+  }
+  document.getElementById('kpiPeakCust').textContent = latestPeriod.customers_peak ?? '-';
+  document.getElementById('kpiPeakHour').textContent = latestPeriod.peak_hour
+    ? `ساعة الذروة: ${latestPeriod.peak_hour}`
+    : '-';
+  document.getElementById('kpiAvgStaff').textContent = latestPeriod.staff_avg != null
+    ? `المتوسط: ${latestPeriod.staff_avg}`
+    : '-';
+  document.getElementById('kpiDwellAvg').textContent = latestPeriod.dwell_avg_s != null
+    ? `${latestPeriod.dwell_avg_s}s`
+    : '-';
+  document.getElementById('kpiDwellMax').textContent = latestPeriod.dwell_max_s != null
+    ? `الأطول: ${latestPeriod.dwell_max_s}s`
+    : '-';
+}
+
+// Fetch all dashboard datasets in parallel and update the UI
+async function refreshDashboard() {
   try {
-    const params = [];
-    if (branchSel.value) params.push(`branch=${encodeURIComponent(branchSel.value)}`);
-    if (camSel.value) params.push(`camera=${encodeURIComponent(camSel.value)}`);
-    const q = params.length ? `?${params.join('&')}` : '';
-    const qDays = `?days=2${params.length ? '&' + params.join('&') : ''}`;
-    const qs = `?window=${winSel.value}&days=2${params.length ? '&' + params.join('&') : ''}`;
-    const [me, live, summary, hourly, issues] = await Promise.all([
+    const filterQuery = buildQueryString();
+    const hourlyQuery = buildQueryString({ days: LOOKBACK_DAYS });
+    const summaryQuery = buildQueryString({
+      window: windowSelect.value,
+      days: LOOKBACK_DAYS,
+    });
+
+    const [currentUser, liveData, summaryData, hourlyData, issuesData] = await Promise.all([
       fetchJson('/api/me'),
-      fetchJson('/api/live' + q),
-      fetchJson('/api/summary/daily' + qs),
-      fetchJson('/api/hourly' + qDays),
-      fetchJson('/api/issues' + q),
+      fetchJson(`/api/live${filterQuery}`),
+      fetchJson(`/api/summary/daily${summaryQuery}`),
+      fetchJson(`/api/hourly${hourlyQuery}`),
+      fetchJson(`/api/issues${filterQuery}`),
     ]);
 
-    if (live.has_data) {
-      document.getElementById('kpiLiveCust').textContent = live.customers;
-      document.getElementById('kpiLiveStaff').textContent = live.staff;
-      const tsText = (live.timestamp || '').slice(0, 19).replace('T', ' ');
-      document.getElementById('kpiLiveTime').textContent = live.cameras_reporting > 1
-        ? `${tsText} (${live.cameras_reporting} كاميرات)`
-        : tsText;
-    }
-    const latest = summary.rows[summary.rows.length - 1];
-    if (latest) {
-      document.getElementById('kpiPeakCust').textContent = latest.customers_peak ?? '-';
-      document.getElementById('kpiPeakHour').textContent = latest.peak_hour ? `ساعة الذروة: ${latest.peak_hour}` : '-';
-      document.getElementById('kpiAvgStaff').textContent = latest.staff_avg != null ? `المتوسط: ${latest.staff_avg}` : '-';
-      document.getElementById('kpiDwellAvg').textContent = latest.dwell_avg_s != null ? `${latest.dwell_avg_s}s` : '-';
-      document.getElementById('kpiDwellMax').textContent = latest.dwell_max_s != null ? `الأطول: ${latest.dwell_max_s}s` : '-';
-    }
-    renderBars(hourly.rows);
-    renderSummary(summary.rows);
-    renderIssues(issues.issues || []);
-    statusEl.textContent = `المستخدم: ${me.username} (${me.department}) | آخر تحديث: ${new Date().toLocaleTimeString('ar-EG')}`;
-  } catch (err) {
-    statusEl.textContent = 'خطأ في التحديث: ' + err.message;
+    updateLiveKpis(liveData);
+    updateSummaryKpis(summaryData.rows);
+    renderHourlyChart(hourlyData.rows);
+    renderSummaryTable(summaryData.rows);
+    renderIssuesTable(issuesData.issues || []);
+
+    const lastUpdatedTime = new Date().toLocaleTimeString('ar-EG');
+    statusBanner.textContent = `المستخدم: ${currentUser.username} (${currentUser.department}) | آخر تحديث: ${lastUpdatedTime}`;
+  } catch (error) {
+    statusBanner.textContent = `خطأ في التحديث: ${error.message}`;
   }
 }
 
-branchSel.addEventListener('change', async () => { camSel.value = ''; await loadCameras(); await refresh(); });
-camSel.addEventListener('change', refresh);
-winSel.addEventListener('change', refresh);
-document.getElementById('refreshBtn').addEventListener('click', async () => { await loadBranches(); await loadCameras(); await refresh(); });
-loadBranches().then(loadCameras).then(refresh);
-setInterval(refresh, 15000);
+// Bind filter controls and start periodic auto-refresh
+branchSelect.addEventListener('change', async () => {
+  cameraSelect.value = '';
+  await loadCameras();
+  await refreshDashboard();
+});
+
+cameraSelect.addEventListener('change', refreshDashboard);
+windowSelect.addEventListener('change', refreshDashboard);
+
+refreshButton.addEventListener('click', async () => {
+  await loadBranches();
+  await loadCameras();
+  await refreshDashboard();
+});
+
+loadBranches().then(loadCameras).then(refreshDashboard);
+setInterval(refreshDashboard, REFRESH_INTERVAL_MS);

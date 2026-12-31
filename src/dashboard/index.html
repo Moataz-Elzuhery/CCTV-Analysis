@@ -7,10 +7,11 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div class="header">
+  <!-- Header & filter controls -->
+  <header class="dashboard-header">
     <div>
       <h1>لوحة تحليل الكاميرات — Remas CCTV</h1>
-      <div id="status" class="status">جارٍ التحميل...</div>
+      <div id="status" class="status-banner">جارٍ التحميل...</div>
     </div>
     <div class="controls">
       <select id="branchSelect"><option value="">كل الفروع</option></select>
@@ -19,48 +20,57 @@
         <option value="24h">يومي (24 ساعة)</option>
         <option value="12h">شيفت (12 ساعة)</option>
       </select>
-      <button id="refreshBtn">تحديث الآن</button>
+      <button id="refreshBtn" type="button">تحديث الآن</button>
     </div>
-  </div>
+  </header>
 
-  <div class="kpis">
+  <!-- KPI summary cards -->
+  <section class="kpi-grid">
     <div class="card">
       <div class="kpi-label">الزبائن الآن</div>
-      <div id="kpiLiveCust" class="kpi-value" style="color:var(--green)">-</div>
-      <div id="kpiLiveTime" class="kpi-sub">-</div>
+      <div id="kpiLiveCust" class="kpi-value kpi-value--customers">-</div>
+      <div id="kpiLiveTime" class="kpi-subtitle">-</div>
     </div>
     <div class="card">
       <div class="kpi-label">أعلى ذروة (Peak)</div>
-      <div id="kpiPeakCust" class="kpi-value" style="color:var(--amber)">-</div>
-      <div id="kpiPeakHour" class="kpi-sub">-</div>
+      <div id="kpiPeakCust" class="kpi-value kpi-value--peak">-</div>
+      <div id="kpiPeakHour" class="kpi-subtitle">-</div>
     </div>
     <div class="card">
       <div class="kpi-label">الموظفين الآن</div>
-      <div id="kpiLiveStaff" class="kpi-value" style="color:var(--accent)">-</div>
-      <div id="kpiAvgStaff" class="kpi-sub">-</div>
+      <div id="kpiLiveStaff" class="kpi-value kpi-value--staff">-</div>
+      <div id="kpiAvgStaff" class="kpi-subtitle">-</div>
     </div>
     <div class="card">
       <div class="kpi-label">متوسط مدة البقاء</div>
-      <div id="kpiDwellAvg" class="kpi-value" style="color:var(--purple)">-</div>
-      <div id="kpiDwellMax" class="kpi-sub">-</div>
+      <div id="kpiDwellAvg" class="kpi-value kpi-value--dwell">-</div>
+      <div id="kpiDwellMax" class="kpi-subtitle">-</div>
     </div>
-  </div>
+  </section>
 
-  <div class="grid-2">
+  <!-- Hourly peak chart & period summary table -->
+  <section class="charts-grid">
     <div class="card">
       <h2 class="section-title">ساعات الذروة (متوسط الزبائن)</h2>
-      <div id="hourlyChart" class="bars"><div class="empty">لا توجد بيانات بعد</div></div>
+      <div id="hourlyChart" class="bar-chart">
+        <div class="empty-state">لا توجد بيانات بعد</div>
+      </div>
     </div>
     <div class="card">
       <h2 class="section-title">ملخص الفترات</h2>
-      <div id="summaryTable"><div class="empty">لا توجد بيانات بعد</div></div>
+      <div id="summaryTable">
+        <div class="empty-state">لا توجد بيانات بعد</div>
+      </div>
     </div>
-  </div>
+  </section>
 
-  <div class="card" style="margin-top:16px">
+  <!-- Operational issues & alerts table -->
+  <section class="card issues-card">
     <h2 class="section-title">المشكلات والتنبيهات التشغيلية</h2>
-    <div id="issuesTable"><div class="empty">لا توجد مشكلات مسجّلة</div></div>
-  </div>
+    <div id="issuesTable">
+      <div class="empty-state">لا توجد مشكلات مسجّلة</div>
+    </div>
+  </section>
 
   <script src="/static/app.js" defer></script>
 </body>

@@ -288,6 +288,6 @@ def test_invalid_query_params_return_400_and_dashboard_escapes_html(tmp_path):
     app_js = client.get("/static/app.js")
     assert app_js.status_code == 200
     assert "function escapeHtml(" in app_js.text
-    assert "escapeHtml(r.details || '-')" in app_js.text
+    assert "escapeHtml(issueRow.details || '-')" in app_js.text
 
     assert client.get("/static/index.html").status_code == 404
