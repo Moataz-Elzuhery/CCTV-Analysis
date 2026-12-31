@@ -38,6 +38,11 @@ def mask_credentials(source: str) -> str:
     return re.sub(r"://[^@/]+@", "://***@", source)
 
 
+def _is_valid_frame(success: bool, frame: object) -> bool:
+    """Reject empty or None frames returned by corrupted RTSP packets."""
+    return bool(success and frame is not None and getattr(frame, "size", 0) > 0)
+
+
 @dataclass(frozen=True)
 class VideoInfo:
     fps: float
@@ -130,7 +135,7 @@ class VideoReader:
 
         while not self._should_stop():
             success, frame = self._capture.read()
-            if success:
+            if _is_valid_frame(success, frame):
                 delay = self._reconnect_delay_s
                 attempts = 0
                 yield frame_index, frame
@@ -245,7 +250,7 @@ class VideoReader:
                 success, frame = current_cap.read()
                 if self._generation != generation:
                     return
-                if success:
+                if _is_valid_frame(success, frame):
                     delay = self._reconnect_delay_s
                     attempts = 0
                     with self._cond:

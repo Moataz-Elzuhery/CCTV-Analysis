@@ -362,3 +362,73 @@ def test_resolve_output_stem_keeps_live_stream_separate_from_local_default(tmp_p
     # Explicit --output is always respected
     custom = tmp_path / "custom.mp4"
     assert _resolve_output_stem(custom, is_stream=True, camera_config=Path("configs/cameras/cam04.json"), explicit_output=True) == custom
+
+
+def test_video_reader_treats_none_or_empty_frame_as_drop_and_reconnects():
+    valid_frame = np.full((48, 64, 3), 5, dtype=np.uint8)
+    empty_frame = np.empty((0, 0, 3), dtype=np.uint8)
+
+    class _CorruptCapture(_FakeCapture):
+        def __init__(self, items):
+            super().__init__([])
+            self._items = list(items)
+
+        def read(self):
+            self.read_calls += 1
+            if self._items:
+                return self._items.pop(0)
+            return False, None
+
+    captures = [
+        _CorruptCapture([(True, None)]),
+        _CorruptCapture([(True, empty_frame)]),
+        _FakeCapture([valid_frame]),
+    ]
+    sleeps: list[float] = []
+
+    with VideoReader(
+        "rtsp://user:pass@10.0.0.5:554/stream1",
+        reconnect_delay_s=0.5,
+        max_reconnect_attempts=2,
+        threaded=False,
+        _capture_factory=lambda _: captures.pop(0) if captures else _FakeCapture([], False),
+        _sleep=sleeps.append,
+    ) as reader:
+        got = list(reader.frames())
+
+    assert len(got) == 1
+    assert int(got[0][0, 0, 0]) == 5
+    assert sleeps[:2] == [0.5, 1.0]
+
+
+def test_pipeline_saves_heatmap_periodically_during_run(tmp_path, monkeypatch):
+    from src.heatmap import HeatmapAccumulator
+
+    video = tmp_path / "in.mp4"
+    write_dummy_video(video, frames=20, size=(100, 100))  # 10 FPS = 2.0s
+    heatmap_path = tmp_path / "out" / "heatmap.png"
+    save_calls: list[int] = []
+    real_save = HeatmapAccumulator.save
+
+    def _spy_save(self, output_path, background=None):
+        save_calls.append(self.samples)
+        return real_save(self, output_path, background=background)
+
+    monkeypatch.setattr(HeatmapAccumulator, "save", _spy_save)
+    settings = Settings(
+        video_source=str(video),
+        output_path=tmp_path / "out" / "unused.mp4",
+        save_video=False,
+    )
+    run_pipeline(
+        settings,
+        _StandingCustomerTracker(),
+        heatmap_path=heatmap_path,
+        heatmap_save_interval_s=0.5,
+    )
+
+    # Periodic saves during loop + final save in finally
+    assert len(save_calls) >= 3
+    assert heatmap_path.exists()
+    img = cv2.imread(str(heatmap_path))
+    assert img is not None and img.shape[:2] == (100, 100)

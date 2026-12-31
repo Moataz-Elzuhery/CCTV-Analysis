@@ -52,3 +52,38 @@ def test_queue_congestion_emits_customer_service_issue():
     assert issues[0].severity == "critical"  # peak=6 >= 2 * threshold(3)
     assert issues[0].duration_s == 15.0
     assert mon.queue_congestion_count == 1
+
+
+def test_cashier_absence_respects_business_hours_including_overnight():
+    # Daytime schedule: 09:00 -> 22:00
+    day_mon = OperationsMonitor(
+        cashier_zone=CASHIER_ZONE,
+        cashier_absent_after_s=10.0,
+        business_hours=(9, 22),
+    )
+    assert day_mon.update(staff=[], queue_count=0, time_s=0.0, timestamp="2026-12-31T08:30:00+02:00") == []
+    assert day_mon.update(staff=[], queue_count=0, time_s=60.0, timestamp="2026-12-31T08:31:00+02:00") == []
+    assert day_mon.update(staff=[], queue_count=0, time_s=120.0, timestamp="2026-12-31T22:05:00+02:00") == []
+    assert day_mon.flush() == []
+    assert day_mon.cashier_absence_count == 0
+
+    # Overnight schedule: 09:00 -> 02:00 next day
+    night_mon = OperationsMonitor(
+        cashier_zone=CASHIER_ZONE,
+        cashier_absent_after_s=10.0,
+        business_hours=(9, 2),
+    )
+    # Closed at 03:00 -> ignored
+    assert night_mon.update(staff=[], queue_count=0, time_s=0.0, timestamp="2026-12-31T03:00:00+02:00") == []
+    assert night_mon.update(staff=[], queue_count=0, time_s=30.0, timestamp="2026-12-31T03:00:30+02:00") == []
+    assert night_mon.flush() == []
+
+    # Ongoing absence starting before closing (01:58 -> 01:59) closes cleanly at 02:01
+    assert night_mon.update(staff=[], queue_count=0, time_s=100.0, timestamp="2026-12-31T01:58:00+02:00") == []
+    assert night_mon.update(staff=[], queue_count=0, time_s=160.0, timestamp="2026-12-31T01:59:00+02:00") == []
+    closed = night_mon.update(staff=[], queue_count=0, time_s=280.0, timestamp="2026-12-31T02:01:00+02:00")
+    assert len(closed) == 1
+    assert closed[0].issue_type == "cashier_absent"
+    assert closed[0].duration_s == 60.0
+    assert night_mon.flush() == []
+    assert night_mon.cashier_absence_count == 1

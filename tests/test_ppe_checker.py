@@ -171,3 +171,22 @@ def test_ppe_explicit_negative_overrides_occlusion_grace():
     issues = checker.flush()
     assert len(issues) == 1
     assert "mask" in issues[0].details
+
+
+def test_ppe_closes_open_violation_when_staff_leaves_frame():
+    """When the last staff member exits the frame, any open violation closes immediately."""
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    checker = PPEChecker(
+        model=_FakePPEModel([[1, 2], [1, 2]]),
+        violation_after_s=10.0,
+        seen_grace_s=20.0,
+    )
+    assert checker.check(frame, [_staff()], time_s=0.0, timestamp="2026-12-31T01:00:00+02:00") == []
+    assert checker.check(frame, [_staff()], time_s=12.0, timestamp="2026-12-31T01:00:12+02:00") == []
+    issues = checker.check(frame, [], time_s=13.0, timestamp="2026-12-31T01:00:13+02:00")
+
+    assert len(issues) == 1
+    assert issues[0].issue_type == "ppe_violation"
+    assert "gloves" in issues[0].details
+    assert issues[0].duration_s == 12.0
+    assert checker.flush() == []

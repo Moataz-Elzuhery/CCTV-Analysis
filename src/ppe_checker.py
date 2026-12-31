@@ -232,7 +232,7 @@ class PPEChecker:
         self._prune_stale_memory(time_s)
         if not staff:
             self.last_statuses = {}
-            return []
+            return self._close_violations(list(self._open_violations.keys()))
 
         crop_images: list[np.ndarray] = []
         crop_metadata: list[tuple[TrackedPerson, int, int]] = []
@@ -245,7 +245,7 @@ class PPEChecker:
 
         if not crop_images:
             self.last_statuses = {}
-            return []
+            return self._close_violations(list(self._open_violations.keys()))
 
         predictions = self._model.predict(
             crop_images,

@@ -7,6 +7,7 @@ over a reference camera frame.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import cv2
@@ -78,5 +79,11 @@ class HeatmapAccumulator:
     def save(self, output_path: Path, background: np.ndarray | None = None) -> Path:
         image = self.render(background)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(output_path), image)
+        temp_path = output_path.with_name(f".{output_path.stem}.tmp{output_path.suffix}")
+        written = cv2.imwrite(str(temp_path), image)
+        if not written:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+            raise OSError(f"Failed to write heatmap image to {output_path}")
+        os.replace(temp_path, output_path)
         return output_path

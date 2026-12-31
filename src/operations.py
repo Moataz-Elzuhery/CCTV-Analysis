@@ -10,9 +10,30 @@ actionable `OperationalIssue` records tagged with the responsible department:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from src.schemas import OperationalIssue, Point, TrackedPerson
 from src.zones import point_in_polygon
+
+
+def is_within_business_hours(
+    timestamp: str,
+    business_hours: tuple[int, int] | None,
+) -> bool:
+    """Return True if `timestamp` falls inside `[open_hour, close_hour)` (supports overnight)."""
+    if business_hours is None or not timestamp:
+        return True
+    try:
+        hour = datetime.fromisoformat(timestamp).hour
+    except ValueError:
+        return True
+    open_hour, close_hour = business_hours
+    if open_hour == close_hour:
+        return True
+    if open_hour < close_hour:
+        return open_hour <= hour < close_hour
+    # Overnight schedule (e.g. 9 -> 2 means 09:00 through 01:59 next day).
+    return hour >= open_hour or hour < close_hour
 
 
 @dataclass
@@ -34,11 +55,21 @@ class OperationsMonitor:
         cashier_absent_after_s: float = 30.0,
         queue_alert_threshold: int = 4,
         queue_alert_after_s: float = 20.0,
+        business_hours: tuple[int, int] | None = None,
     ) -> None:
+        if business_hours is not None:
+            open_hour, close_hour = business_hours
+            valid_open = isinstance(open_hour, int) and not isinstance(open_hour, bool) and 0 <= open_hour <= 23
+            valid_close = isinstance(close_hour, int) and not isinstance(close_hour, bool) and 0 <= close_hour <= 23
+            if not (valid_open and valid_close):
+                raise ValueError(
+                    f"business_hours must be two integers in 0..23; got {business_hours!r}"
+                )
         self._cashier_zone = cashier_zone
         self._cashier_absent_after_s = max(0.0, cashier_absent_after_s)
         self._queue_alert_threshold = max(1, queue_alert_threshold)
         self._queue_alert_after_s = max(0.0, queue_alert_after_s)
+        self._business_hours = business_hours
 
         self._absence_span: _OpenSpan | None = None
         self._queue_span: _OpenSpan | None = None
@@ -58,28 +89,34 @@ class OperationsMonitor:
         issues: list[OperationalIssue] = []
 
         if self._cashier_zone is not None:
-            cashier_present = any(
-                point_in_polygon(staff_member.box.bottom_center, self._cashier_zone)
-                for staff_member in staff
-            )
-            if not cashier_present:
-                if self._absence_span is None:
-                    self._absence_span = _OpenSpan(
-                        started_at=timestamp,
-                        last_at=timestamp,
-                        start_time_s=time_s,
-                        last_time_s=time_s,
-                        peak_queue=queue_count,
-                    )
-                else:
-                    self._absence_span.last_at = timestamp
-                    self._absence_span.last_time_s = time_s
-                    if queue_count > self._absence_span.peak_queue:
-                        self._absence_span.peak_queue = queue_count
-            else:
+            if not is_within_business_hours(timestamp, self._business_hours):
+                # Close any open absence span at closing time and stay quiet while closed.
                 issue = self._close_absence()
                 if issue is not None:
                     issues.append(issue)
+            else:
+                cashier_present = any(
+                    point_in_polygon(staff_member.box.bottom_center, self._cashier_zone)
+                    for staff_member in staff
+                )
+                if not cashier_present:
+                    if self._absence_span is None:
+                        self._absence_span = _OpenSpan(
+                            started_at=timestamp,
+                            last_at=timestamp,
+                            start_time_s=time_s,
+                            last_time_s=time_s,
+                            peak_queue=queue_count,
+                        )
+                    else:
+                        self._absence_span.last_at = timestamp
+                        self._absence_span.last_time_s = time_s
+                        if queue_count > self._absence_span.peak_queue:
+                            self._absence_span.peak_queue = queue_count
+                else:
+                    issue = self._close_absence()
+                    if issue is not None:
+                        issues.append(issue)
 
         if queue_count >= self._queue_alert_threshold:
             if self._queue_span is None:

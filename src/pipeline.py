@@ -55,6 +55,7 @@ from src.zones import ZoneCounter
 logger = logging.getLogger(__name__)
 
 PROGRESS_LOG_EVERY = 100  # processed frames
+MAX_CONSECUTIVE_FRAME_ERRORS = 10
 QUIT_KEY = ord("q")
 
 
@@ -105,6 +106,7 @@ def run_pipeline(
     dwell_csv_path: Path | None = None,
     issues_csv_path: Path | None = None,
     heatmap_path: Path | None = None,
+    heatmap_save_interval_s: float | None = None,
     ppe_checker: PPEChecker | None = None,
     stop_event: threading.Event | None = None,
     keep_history: bool = True,
@@ -165,13 +167,23 @@ def run_pipeline(
             counter = ZoneCounter(zones_px, track_unique_ids=keep_history)
             dwell_tracker = DwellTracker(min_dwell_s=min_dwell_s)
             cashier_zone_px = staff_zones_px.get("left_counter") or staff_zones_px.get("cashier")
-            ops_monitor = OperationsMonitor(cashier_zone=cashier_zone_px)
+            ops_monitor = OperationsMonitor(
+                cashier_zone=cashier_zone_px,
+                business_hours=settings.business_hours,
+            )
             heatmap = (
                 HeatmapAccumulator(info.width, info.height)
                 if heatmap_path is not None
                 else None
             )
             heatmap_bg: np.ndarray | None = None
+            effective_heatmap_interval = (
+                settings.heatmap_save_interval_s
+                if heatmap_save_interval_s is None
+                else max(0.0, heatmap_save_interval_s)
+            )
+            last_heatmap_save_s: float | None = None
+            consecutive_frame_errors = 0
             conversion_tracker = (
                 NoPurchaseTracker(min_visit_s=min_dwell_s)
                 if "queue" in zones_px
@@ -239,6 +251,10 @@ def run_pipeline(
                             logger.info("Stop signal received; exiting cleanly")
                             break
 
+                        if frame is None or getattr(frame, "size", 0) == 0:
+                            logger.warning("Skipping empty/corrupted frame at index %d", frame_index)
+                            continue
+
                         iter_start_mono = time.monotonic()
                         ts = now_iso()
                         time_s = (
@@ -247,115 +263,138 @@ def run_pipeline(
                             else round(frame_index / info.fps, 2)
                         )
 
-                        step_index = summary.frames_processed
-                        if heatmap is not None and heatmap_bg is None:
-                            heatmap_bg = frame.copy()
-                        # 1. Track & confirm
-                        confirmed = confirmer.filter(tracker.track(frame), step_index)
-                        # 2. Classify staff vs customers
-                        customers, staff = _split_roles(frame, confirmed, classifier, step_index)
-                        # 3. Update zones, dwell, operations, PPE, heatmap
-                        update = counter.update(customers, frame_index)
+                        try:
+                            step_index = summary.frames_processed
+                            if heatmap is not None and heatmap_bg is None:
+                                heatmap_bg = frame.copy()
+                            # 1. Track & confirm
+                            confirmed = confirmer.filter(tracker.track(frame), step_index)
+                            # 2. Classify staff vs customers
+                            customers, staff = _split_roles(frame, confirmed, classifier, step_index)
+                            # 3. Update zones, dwell, operations, PPE, heatmap
+                            update = counter.update(customers, frame_index)
 
-                        if heatmap is not None:
-                            heatmap.update(update.people_by_zone.get("customers", []))
-                        if conversion_tracker is not None:
-                            conversion_tracker.update(
-                                customers_in_store=update.people_by_zone.get("customers", []),
-                                customers_at_checkout=update.people_by_zone.get("queue", []),
+                            if heatmap is not None:
+                                heatmap.update(update.people_by_zone.get("customers", []))
+                                if heatmap_path is not None and effective_heatmap_interval > 0:
+                                    if last_heatmap_save_s is None:
+                                        last_heatmap_save_s = time_s
+                                    elif (time_s - last_heatmap_save_s) >= effective_heatmap_interval:
+                                        try:
+                                            heatmap.save(heatmap_path, background=heatmap_bg)
+                                        except OSError as exc:
+                                            logger.warning("Failed to save periodic heatmap: %s", exc)
+                                        last_heatmap_save_s = time_s
+                            if conversion_tracker is not None:
+                                conversion_tracker.update(
+                                    customers_in_store=update.people_by_zone.get("customers", []),
+                                    customers_at_checkout=update.people_by_zone.get("queue", []),
+                                    time_s=time_s,
+                                )
+
+                            completed_dwell = dwell_tracker.update(update.people_by_zone, time_s, ts)
+                            if completed_dwell:
+                                if dwell_sink is not None:
+                                    dwell_sink.write(completed_dwell)
+                                if keep_history:
+                                    summary.dwell_records.extend(completed_dwell)
+
+                            new_issues = ops_monitor.update(
+                                staff=staff,
+                                queue_count=counter.current_counts.get("queue", 0),
                                 time_s=time_s,
+                                timestamp=ts,
                             )
-
-                        completed_dwell = dwell_tracker.update(update.people_by_zone, time_s, ts)
-                        if completed_dwell:
-                            if dwell_sink is not None:
-                                dwell_sink.write(completed_dwell)
-                            if keep_history:
-                                summary.dwell_records.extend(completed_dwell)
-
-                        new_issues = ops_monitor.update(
-                            staff=staff,
-                            queue_count=counter.current_counts.get("queue", 0),
-                            time_s=time_s,
-                            timestamp=ts,
-                        )
-                        if new_issues:
-                            if issues_sink is not None:
-                                issues_sink.write(new_issues)
-                            if keep_history:
-                                summary.issues.extend(new_issues)
-
-                        if ppe_checker is not None:
-                            ppe_issues = ppe_checker.check(
-                                frame, staff, time_s=time_s, timestamp=ts
-                            )
-                            if ppe_issues:
+                            if new_issues:
                                 if issues_sink is not None:
-                                    issues_sink.write(ppe_issues)
+                                    issues_sink.write(new_issues)
                                 if keep_history:
-                                    summary.issues.extend(ppe_issues)
+                                    summary.issues.extend(new_issues)
 
-                        if update.events:
-                            stamped_events = [replace(e, timestamp=ts) for e in update.events]
-                            if events_sink is not None:
-                                events_sink.write(stamped_events, time_s=time_s)
-                            if keep_history:
-                                summary.events.extend(stamped_events)
-
-                        if line_counter is not None:
-                            crossings = line_counter.update(customers, step_index)
-                            if crossings:
-                                stamped_crossings = [replace(c, timestamp=ts) for c in crossings]
-                                if line_events_sink is not None:
-                                    line_events_sink.write(stamped_crossings, time_s=time_s)
-                                if keep_history:
-                                    summary.line_events.extend(stamped_crossings)
-
-                        if len(staff) > summary.peak_staff:
-                            summary.peak_staff = len(staff)
-
-                        # 4. Stream per-second snapshot & draw overlays
-                        current_sec = int(time_s)
-                        if current_sec > last_sampled_sec:
-                            last_sampled_sec = current_sec
-                            snapshot = {**counter.current_counts, "staff": len(staff)}
-                            if line_counter is not None:
-                                snapshot["entries"] = line_counter.entries
-                                snapshot["exits"] = line_counter.exits
-                            if occupancy_sink is not None:
-                                occupancy_sink.write(time_s, snapshot, timestamp=ts)
-                            if keep_history:
-                                summary.occupancy.append(OccupancySample(ts, time_s, snapshot))
-
-                        if writer is not None or show:
-                            in_zone_ids = {
-                                p.track_id
-                                for group in update.people_by_zone.values()
-                                for p in group
-                            }
-                            staff_ids = {p.track_id for p in staff}
-                            draw_zones(frame, zones_px)
-                            draw_zones(frame, staff_zones_px, color=BLUE)
-                            if entry_line_px is not None:
-                                draw_entry_line(frame, entry_line_px[0], entry_line_px[1])
-                            draw_people(
-                                frame, confirmed, in_zone_ids=in_zone_ids, staff_ids=staff_ids
-                            )
                             if ppe_checker is not None:
-                                draw_ppe_overlays(frame, staff, ppe_checker.last_statuses)
-                            draw_zone_counters(
-                                frame,
-                                counter.current_counts,
-                                counter.peak_counts,
-                                staff_count=len(staff),
-                                total_customers=None,
-                                entries=line_counter.entries if line_counter is not None else None,
-                                exits=line_counter.exits if line_counter is not None else None,
-                            )
-                            if writer is not None:
-                                writer.write(frame)
+                                ppe_issues = ppe_checker.check(
+                                    frame, staff, time_s=time_s, timestamp=ts
+                                )
+                                if ppe_issues:
+                                    if issues_sink is not None:
+                                        issues_sink.write(ppe_issues)
+                                    if keep_history:
+                                        summary.issues.extend(ppe_issues)
 
-                        summary.frames_processed += 1
+                            if update.events:
+                                stamped_events = [replace(e, timestamp=ts) for e in update.events]
+                                if events_sink is not None:
+                                    events_sink.write(stamped_events, time_s=time_s)
+                                if keep_history:
+                                    summary.events.extend(stamped_events)
+
+                            if line_counter is not None:
+                                crossings = line_counter.update(customers, step_index)
+                                if crossings:
+                                    stamped_crossings = [replace(c, timestamp=ts) for c in crossings]
+                                    if line_events_sink is not None:
+                                        line_events_sink.write(stamped_crossings, time_s=time_s)
+                                    if keep_history:
+                                        summary.line_events.extend(stamped_crossings)
+
+                            if len(staff) > summary.peak_staff:
+                                summary.peak_staff = len(staff)
+
+                            # 4. Stream per-second snapshot & draw overlays
+                            current_sec = int(time_s)
+                            if current_sec > last_sampled_sec:
+                                last_sampled_sec = current_sec
+                                snapshot = {**counter.current_counts, "staff": len(staff)}
+                                if line_counter is not None:
+                                    snapshot["entries"] = line_counter.entries
+                                    snapshot["exits"] = line_counter.exits
+                                if occupancy_sink is not None:
+                                    occupancy_sink.write(time_s, snapshot, timestamp=ts)
+                                if keep_history:
+                                    summary.occupancy.append(OccupancySample(ts, time_s, snapshot))
+
+                            if writer is not None or show:
+                                in_zone_ids = {
+                                    p.track_id
+                                    for group in update.people_by_zone.values()
+                                    for p in group
+                                }
+                                staff_ids = {p.track_id for p in staff}
+                                draw_zones(frame, zones_px)
+                                draw_zones(frame, staff_zones_px, color=BLUE)
+                                if entry_line_px is not None:
+                                    draw_entry_line(frame, entry_line_px[0], entry_line_px[1])
+                                draw_people(
+                                    frame, confirmed, in_zone_ids=in_zone_ids, staff_ids=staff_ids
+                                )
+                                if ppe_checker is not None:
+                                    draw_ppe_overlays(frame, staff, ppe_checker.last_statuses)
+                                draw_zone_counters(
+                                    frame,
+                                    counter.current_counts,
+                                    counter.peak_counts,
+                                    staff_count=len(staff),
+                                    total_customers=None,
+                                    entries=line_counter.entries if line_counter is not None else None,
+                                    exits=line_counter.exits if line_counter is not None else None,
+                                )
+                                if writer is not None:
+                                    writer.write(frame)
+
+                            consecutive_frame_errors = 0
+                            summary.frames_processed += 1
+                        except cv2.error as exc:
+                            consecutive_frame_errors += 1
+                            logger.warning(
+                                "OpenCV error processing frame %d (%d/%d): %s",
+                                frame_index,
+                                consecutive_frame_errors,
+                                MAX_CONSECUTIVE_FRAME_ERRORS,
+                                exc,
+                            )
+                            if consecutive_frame_errors >= MAX_CONSECUTIVE_FRAME_ERRORS:
+                                raise
+                            continue
                         _log_progress(summary.frames_processed, info.total_frames // stride)
 
                         if show and _user_pressed_quit(frame):
