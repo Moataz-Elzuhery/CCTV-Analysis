@@ -95,3 +95,29 @@ def test_camera_config_json_overrides_zones_and_optional_fields(tmp_path):
     assert list(settings.staff_zones.keys()) == ["counter"]
     assert settings.queue_zone == ((0.2, 0.2), (0.4, 0.2), (0.4, 0.5), (0.2, 0.5))
     assert settings.entry_line == ((0.1, 0.2), (0.5, 0.2))
+
+
+def test_business_hours_and_heatmap_interval_env_and_json(tmp_path):
+    assert Settings.from_env({"BUSINESS_HOURS": "9-2"}).business_hours == (9, 2)
+    assert Settings.from_env({"BUSINESS_HOURS": "09:00-23:00"}).business_hours == (9, 23)
+    assert Settings.from_env({"HEATMAP_SAVE_INTERVAL_S": "120"}).heatmap_save_interval_s == 120.0
+
+    with pytest.raises(ValueError, match="BUSINESS_HOURS"):
+        Settings.from_env({"BUSINESS_HOURS": "25-2"})
+
+    with pytest.raises(ValueError, match="BUSINESS_HOURS"):
+        Settings.from_env({"BUSINESS_HOURS": "9"})
+
+    cfg = tmp_path / "cam_hours.json"
+    cfg.write_text(
+        '{"name": "cam_hours", "business_hours": [8, 23]}',
+        encoding="utf-8",
+    )
+    assert Settings.from_env({"CAMERA_CONFIG": str(cfg)}).business_hours == (8, 23)
+
+    cfg_str = tmp_path / "cam_hours_str.json"
+    cfg_str.write_text(
+        '{"name": "cam_hours_str", "business_hours": "10:00-02:00"}',
+        encoding="utf-8",
+    )
+    assert Settings.from_env({"CAMERA_CONFIG": str(cfg_str)}).business_hours == (10, 2)

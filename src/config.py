@@ -58,6 +58,11 @@ class Settings:
     reconnect_delay_s: float = 3.0
     max_reconnect_attempts: int = 0  # 0 = infinite retries
     stall_timeout_s: float = 15.0  # reconnect if no frame arrives for this long (0 = disabled)
+    # Optional operating hours (open_hour, close_hour) in 0..23; supports overnight e.g. (9, 2).
+    # When set, cashier-absence alerts are suppressed outside business hours.
+    business_hours: tuple[int, int] | None = None
+    # Periodic heatmap save interval in seconds for 24/7 runs (0 = only save on exit).
+    heatmap_save_interval_s: float = 300.0
 
     # Model & tracker
     model_path: Path = PROJECT_ROOT / "models" / "yolo26n.pt"
@@ -145,6 +150,8 @@ class Settings:
             updates["queue_zone"] = data["queue_zone"]
         if "entry_line" in data:
             updates["entry_line"] = data["entry_line"]
+        if "business_hours" in data:
+            updates["business_hours"] = data["business_hours"]
         return replace(self, **updates)
 
     def min_track_frames(self, fps: float) -> int:
@@ -187,6 +194,21 @@ def _as_tracker_config(value: str) -> str:
     """Resolve local tracker YAML files relative to project root; keep Ultralytics presets as-is."""
     candidate = _as_path(value)
     return str(candidate) if candidate.is_file() else value
+
+
+def _as_business_hours(value: str) -> tuple[int, int]:
+    """Parse `HH-HH` or `HH:MM-HH:MM` into `(open_hour, close_hour)` in 0..23."""
+    parts = [p.strip() for p in value.split("-")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError("Expected format HH-HH or HH:MM-HH:MM (e.g. 9-2 or 09:00-23:00)")
+    hours: list[int] = []
+    for part in parts:
+        hour_str = part.split(":", 1)[0].strip()
+        hour = int(hour_str)
+        if not 0 <= hour <= 23:
+            raise ValueError(f"Hour must be between 0 and 23; got {hour}")
+        hours.append(hour)
+    return hours[0], hours[1]
 
 
 def _as_entry_line(value: str) -> tuple[Point, Point]:
@@ -262,6 +284,19 @@ def load_camera_config(config_path: Path) -> dict[str, object]:
         if p1 == p2:
             raise ValueError("Camera config 'entry_line' endpoints must be distinct")
         parsed["entry_line"] = (p1, p2)
+    if "business_hours" in raw and raw["business_hours"] is not None:
+        raw_hours = raw["business_hours"]
+        if isinstance(raw_hours, str):
+            parsed["business_hours"] = _as_business_hours(raw_hours)
+        elif isinstance(raw_hours, list) and len(raw_hours) == 2:
+            open_hour, close_hour = raw_hours
+            valid_open = isinstance(open_hour, int) and not isinstance(open_hour, bool) and 0 <= open_hour <= 23
+            valid_close = isinstance(close_hour, int) and not isinstance(close_hour, bool) and 0 <= close_hour <= 23
+            if not (valid_open and valid_close):
+                raise ValueError("Camera config 'business_hours' hours must be integers in 0..23")
+            parsed["business_hours"] = (open_hour, close_hour)
+        else:
+            raise ValueError("Camera config 'business_hours' must be [open_hour, close_hour] or 'HH-HH'")
     return parsed
 
 
@@ -292,6 +327,8 @@ _ENV_VARIABLES: dict[str, tuple[str, Callable[[str], object]]] = {
     "RECONNECT_DELAY_S": ("reconnect_delay_s", float),
     "MAX_RECONNECT_ATTEMPTS": ("max_reconnect_attempts", int),
     "STALL_TIMEOUT_S": ("stall_timeout_s", float),
+    "BUSINESS_HOURS": ("business_hours", _as_business_hours),
+    "HEATMAP_SAVE_INTERVAL_S": ("heatmap_save_interval_s", float),
     "QUEUE_ZONE": ("queue_zone", _as_polygon),
     "ENTRY_LINE": ("entry_line", _as_entry_line),
 }
